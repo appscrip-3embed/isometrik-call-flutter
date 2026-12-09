@@ -33,6 +33,7 @@ class IsometrikCallPageConfig {
     this.headerBuilder,
     this.avatarBuilder,
     this.controlsBuilder,
+    this.videoUpgradeRequestBuilder,
     this.statusTextStyle,
     this.peerNameTextStyle,
     this.onCallEnded,
@@ -88,6 +89,24 @@ class IsometrikCallPageConfig {
   /// Replace the default control buttons (mute / speaker / end).
   final Widget Function(BuildContext context, IsometrikCallController ctrl)?
   controlsBuilder;
+
+  /// Replace the "peer wants to switch to video" prompt shown on an audio
+  /// call when the other side requests video.
+  ///
+  /// [request] carries the requester (`senderName`, `senderId`, …). Wire the
+  /// buttons to [onAccept] / [onDecline] — they send the response and log
+  /// failures. Disable them while `ctrl.isPublishBusy` is true.
+  ///
+  /// The returned widget is laid over the whole call screen, so position it
+  /// yourself (e.g. wrap in [Center]). When null, the default card is shown.
+  final Widget Function(
+    BuildContext context,
+    IsometrikCallController ctrl,
+    IsometrikMeeting request,
+    VoidCallback onAccept,
+    VoidCallback onDecline,
+  )?
+  videoUpgradeRequestBuilder;
 
   final TextStyle? statusTextStyle;
   final TextStyle? peerNameTextStyle;
@@ -593,12 +612,20 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
               ),
             if (videoReq != null)
               Positioned.fill(
-                child: Center(
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 16),
-                    child: _buildVideoUpgradeBanner(videoReq),
-                  ),
-                ),
+                child:
+                    _cfg.videoUpgradeRequestBuilder?.call(
+                      context,
+                      _ctrl,
+                      videoReq,
+                      _acceptVideoUpgrade,
+                      _declineVideoUpgrade,
+                    ) ??
+                    Center(
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 16),
+                        child: _buildVideoUpgradeBanner(videoReq),
+                      ),
+                    ),
               ),
             // if (_cfg.showVideoUpgradeButton &&
             //     !_ctrl.hasVideo &&
@@ -1126,6 +1153,16 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
     );
   }
 
+  void _acceptVideoUpgrade() => _runAction(
+    () => _ctrl.respondToVideoUpgrade(accept: true),
+    label: 'video_upgrade_accept',
+  );
+
+  void _declineVideoUpgrade() => _runAction(
+    () => _ctrl.respondToVideoUpgrade(accept: false),
+    label: 'video_upgrade_decline',
+  );
+
   Widget _buildVideoUpgradeBanner(IsometrikMeeting meeting) {
     return Center(
       child: Material(
@@ -1153,10 +1190,7 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
                   TextButton(
                     onPressed: _ctrl.isPublishBusy
                         ? null
-                        : () => _runAction(
-                            () => _ctrl.respondToVideoUpgrade(accept: false),
-                            label: 'video_upgrade_decline',
-                          ),
+                        : _declineVideoUpgrade,
                     child: const Text(
                       'Cancel',
                       style: TextStyle(color: Colors.green),
@@ -1164,12 +1198,7 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
                   ),
                   const SizedBox(width: 8),
                   TextButton(
-                    onPressed: _ctrl.isPublishBusy
-                        ? null
-                        : () => _runAction(
-                            () => _ctrl.respondToVideoUpgrade(accept: true),
-                            label: 'video_upgrade_accept',
-                          ),
+                    onPressed: _ctrl.isPublishBusy ? null : _acceptVideoUpgrade,
                     child: const Text(
                       'Switch',
                       style: TextStyle(color: Colors.green),
