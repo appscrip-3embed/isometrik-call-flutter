@@ -23,6 +23,10 @@ class IsometrikCallPageConfig {
     this.encryptionLabelText = 'End-to-end encrypted',
     this.showVideoUpgradeButton = true,
     this.showScreenShareButton = true,
+    this.localDisplayName,
+    this.localAvatarUrl,
+    this.cameraOffBackgroundColor,
+    this.cameraOffAccentColor,
     this.showMeetingIdDebug = false,
     this.autoPopOnEnded = true,
     this.autoPopDelay = const Duration(seconds: 2),
@@ -52,6 +56,19 @@ class IsometrikCallPageConfig {
   /// iOS also needs a Broadcast Upload Extension in the host app — see
   /// INTEGRATION.md "Screen sharing".
   final bool showScreenShareButton;
+
+  /// This user's name / photo for their own tile while their camera is off.
+  /// Defaults to "You" with an initial.
+  final String? localDisplayName;
+  final String? localAvatarUrl;
+
+  /// Camera-off tile background. Defaults to the app theme: near-black in
+  /// dark mode, light grey in light mode.
+  final Color? cameraOffBackgroundColor;
+
+  /// Camera-off tile name + speaking indicator color. Defaults to the
+  /// theme's `colorScheme.primary`.
+  final Color? cameraOffAccentColor;
 
   /// Show the raw meetingId below the peer name (debug / diagnostics).
   final bool showMeetingIdDebug;
@@ -287,7 +304,10 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     super.didChangeAppLifecycleState(state);
     if (state == AppLifecycleState.resumed) {
-      _runAction(_ctrl.refreshIosAudioAfterAppForegrounded, label: 'ios_audio_foreground');
+      _runAction(
+        _ctrl.refreshIosAudioAfterAppForegrounded,
+        label: 'ios_audio_foreground',
+      );
     }
   }
 
@@ -705,11 +725,23 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
         : _firstVideoTrack(room.localParticipant);
     final remoteParticipants =
         room?.remoteParticipants.values.toList() ?? <RemoteParticipant>[];
+    final isOneToOne = remoteParticipants.length <= 1;
     final remoteTiles = <_ParticipantVideoTileData>[
-      for (final p in remoteParticipants)
+      for (var i = 0; i < remoteParticipants.length; i++)
         _ParticipantVideoTileData(
-          label: p.identity,
-          track: _firstVideoTrack(p),
+          label: remoteParticipants[i].identity,
+          track: _firstVideoTrack(remoteParticipants[i]),
+          identity: _TileIdentity(
+            // 1:1 — the host gave us a friendly name and photo.
+            name: isOneToOne
+                ? _ctrl.peerName
+                : _MinimizedCallWindowState._displayNameForParticipant(
+                    remoteParticipants[i],
+                    fallbackIndex: i + 1,
+                  ),
+            imageUrl: isOneToOne ? _ctrl.peerImageUrl : null,
+            isSpeaking: remoteParticipants[i].isSpeaking,
+          ),
         ),
     ];
 
@@ -788,6 +820,13 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
     final pipPlaceholder = showLocalInFullscreen
         ? 'Waiting for other user to join…'
         : 'Camera off';
+    final offStyle = _cameraOffStyle(context);
+    // No remote yet → keep the "waiting" text instead of an avatar tile.
+    final remoteIdentity = remoteTile?.identity;
+    final fullScreenIdentity = showLocalInFullscreen
+        ? _localIdentity
+        : remoteIdentity;
+    final pipIdentity = showLocalInFullscreen ? remoteIdentity : _localIdentity;
 
     return LayoutBuilder(
       key: key,
@@ -825,6 +864,8 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
                 borderRadius: 0,
                 showLabelPill: false,
                 ignoreVideoGestures: true,
+                identity: fullScreenIdentity,
+                offStyle: offStyle,
               ),
             ),
             AnimatedPositioned(
@@ -872,6 +913,9 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
                       borderRadius: 16,
                       showLabelPill: false,
                       ignoreVideoGestures: true,
+                      identity: pipIdentity,
+                      offStyle: offStyle,
+                      compact: true,
                     ),
                     if (!showLocalInFullscreen)
                       Positioned(
@@ -920,8 +964,13 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
         _ctrl.isLocalVideoEnabled;
     final tiles = <_ParticipantVideoTileData>[
       ...remoteTiles,
-      _ParticipantVideoTileData(label: '', track: localTrack),
+      _ParticipantVideoTileData(
+        label: '',
+        track: localTrack,
+        identity: _localIdentity,
+      ),
     ];
+    final offStyle = _cameraOffStyle(context);
     return LayoutBuilder(
       key: key,
       builder: (BuildContext context, BoxConstraints constraints) {
@@ -948,6 +997,9 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
                     borderRadius: tileRadius,
                     // WhatsApp-like group layout: no name pill overlays on tiles.
                     showLabelPill: false,
+                    identity: tile.identity,
+                    offStyle: offStyle,
+                    compact: participantCount > 4,
                   ),
                   if (isLocalTile)
                     Positioned(
@@ -1285,9 +1337,32 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
     );
   }
 
-  /// Camera track only — screen shares render in [_buildScreenShareBody].
+  /// Live camera track only — screen shares render in
+  /// [_buildScreenShareBody]; a muted (camera-off) track returns `null`.
   VideoTrack? _firstVideoTrack(Participant? participant) =>
       IsometrikCallController.cameraTrackOf(participant);
+
+  _TileIdentity get _localIdentity {
+    final local = _ctrl.liveKit.currentRoom?.localParticipant;
+    final name = _cfg.localDisplayName?.trim() ?? '';
+    return _TileIdentity(
+      name: name.isEmpty ? 'You' : name,
+      imageUrl: _cfg.localAvatarUrl,
+      isSpeaking: !_ctrl.isMuted && (local?.isSpeaking ?? false),
+    );
+  }
+
+  _CameraOffStyle _cameraOffStyle(BuildContext context) {
+    final theme = Theme.of(context);
+    final dark = theme.brightness == Brightness.dark;
+    return _CameraOffStyle(
+      background:
+          _cfg.cameraOffBackgroundColor ??
+          (dark ? const Color(0xFF1F2223) : const Color(0xFFF2F3F5)),
+      accent: _cfg.cameraOffAccentColor ?? theme.colorScheme.primary,
+      dark: dark,
+    );
+  }
 
   void _toggleScreenShare() {
     _runAction(() async {
@@ -1327,7 +1402,10 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
       children: <Widget>[
         const ColoredBox(color: Colors.black),
         Padding(
-          padding: EdgeInsets.only(top: topInset + 96, bottom: bottomInset + 104),
+          padding: EdgeInsets.only(
+            top: topInset + 96,
+            bottom: bottomInset + 104,
+          ),
           child: VideoTrackRenderer(
             share.track,
             key: ValueKey<String>('screen_${share.track.sid}'),
@@ -1565,10 +1643,126 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
 // -----------------------------------------------------------------------------
 
 class _ParticipantVideoTileData {
-  const _ParticipantVideoTileData({required this.label, required this.track});
+  const _ParticipantVideoTileData({
+    required this.label,
+    required this.track,
+    this.identity,
+  });
 
   final String label;
   final VideoTrack? track;
+  final _TileIdentity? identity;
+}
+
+/// Who a tile belongs to — drawn when their camera is off.
+class _TileIdentity {
+  const _TileIdentity({
+    required this.name,
+    this.imageUrl,
+    this.isSpeaking = false,
+  });
+
+  final String name;
+  final String? imageUrl;
+  final bool isSpeaking;
+}
+
+class _CameraOffStyle {
+  const _CameraOffStyle({
+    required this.background,
+    required this.accent,
+    required this.dark,
+  });
+
+  final Color background;
+  final Color accent;
+  final bool dark;
+}
+
+/// WhatsApp-style camera-off tile: avatar, name, and a speaking indicator on
+/// a theme-aware background (instead of a frozen last video frame).
+class _CameraOffTile extends StatelessWidget {
+  const _CameraOffTile({
+    required this.identity,
+    required this.style,
+    this.compact = false,
+  });
+
+  final _TileIdentity identity;
+  final _CameraOffStyle style;
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) {
+    final diameter = compact ? 56.0 : 104.0;
+    final name = identity.name.trim();
+    final initial = name.isEmpty ? '?' : name.characters.first.toUpperCase();
+    final initialAvatar = ColoredBox(
+      color: style.accent.withValues(alpha: style.dark ? 0.35 : 0.2),
+      child: Center(
+        child: Text(
+          initial,
+          style: TextStyle(
+            color: style.dark ? Colors.white : style.accent,
+            fontSize: diameter * 0.4,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+      ),
+    );
+    final url = identity.imageUrl?.trim() ?? '';
+    return ColoredBox(
+      color: style.background,
+      child: Center(
+        child: SingleChildScrollView(
+          physics: const NeverScrollableScrollPhysics(),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              SizedBox.square(
+                dimension: diameter,
+                child: ClipOval(
+                  child: url.isEmpty
+                      ? initialAvatar
+                      : Image.network(
+                          url,
+                          fit: BoxFit.cover,
+                          errorBuilder: (_, _, _) => initialAvatar,
+                        ),
+                ),
+              ),
+              // Fixed height so the name doesn't jump when speaking toggles.
+              SizedBox(
+                height: compact ? 18 : 26,
+                child: identity.isSpeaking
+                    ? Icon(
+                        Icons.graphic_eq_rounded,
+                        color: style.accent,
+                        size: compact ? 16 : 24,
+                      )
+                    : null,
+              ),
+              if (!compact)
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  child: Text(
+                    name,
+                    textAlign: TextAlign.center,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: style.accent,
+                      fontSize: 22,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 enum _PipCorner { topLeft, topRight, bottomLeft, bottomRight }
@@ -1581,6 +1775,9 @@ class _VideoTile extends StatelessWidget {
     this.borderRadius = 14,
     this.showLabelPill = true,
     this.ignoreVideoGestures = false,
+    this.identity,
+    this.offStyle,
+    this.compact = false,
   });
 
   final String label;
@@ -1590,6 +1787,12 @@ class _VideoTile extends StatelessWidget {
   final bool showLabelPill;
   final bool ignoreVideoGestures;
 
+  /// With [offStyle], a missing / muted track shows [_CameraOffTile]
+  /// instead of the [placeholder] text.
+  final _TileIdentity? identity;
+  final _CameraOffStyle? offStyle;
+  final bool compact;
+
   @override
   Widget build(BuildContext context) {
     return ClipRRect(
@@ -1598,7 +1801,13 @@ class _VideoTile extends StatelessWidget {
         fit: StackFit.expand,
         children: <Widget>[
           Container(color: Colors.white10),
-          if (track != null)
+          if (track == null && identity != null && offStyle != null)
+            _CameraOffTile(
+              identity: identity!,
+              style: offStyle!,
+              compact: compact,
+            )
+          else if (track != null)
             IgnorePointer(
               // Prevent internal renderer from handling tap gestures
               // (some flutter_webrtc versions use taps for focus/exposure).
@@ -2118,7 +2327,8 @@ class _MinimizedCallWindowState extends State<_MinimizedCallWindow>
   ) {
     if (publications == null) return null;
     for (final publication in publications) {
-      if (publication.isScreenShare) continue; // camera tiles only
+      // Camera tiles only; a muted camera would render a frozen frame.
+      if (publication.isScreenShare || publication.muted) continue;
       final track = publication.track;
       if (track is VideoTrack) return track;
     }

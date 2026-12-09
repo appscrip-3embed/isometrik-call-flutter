@@ -264,6 +264,25 @@ final auth = await callSdk.login(email: email, password: password);
 
 ---
 
+## 7.0 iOS without CallKit (`usePushKit: false`)
+
+There is no system incoming screen in this mode, so pass `onShowIncomingCall`
+and show the SDK's ringing page:
+
+```dart
+sdk.enableAutoCallHandling(
+  onShowCallPage: (c) => IsometrikCallPage.show(context, controller: c),
+  onShowIncomingCall: (call) =>
+      IsometrikIncomingCallPage.show(context, sdk: sdk, call: call),
+);
+```
+
+Accept runs the same flow as a CallKit answer and ends in `onShowCallPage`.
+Decline and the no-answer timeout reject the call. Calls only arrive over MQTT
+while the app is running; a backgrounded or killed app won't ring.
+
+---
+
 ## 7.1 Screen sharing (audio + video calls)
 
 `IsometrikCallPage` shows a screen-share button once the call is connected

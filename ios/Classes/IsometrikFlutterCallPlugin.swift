@@ -274,6 +274,13 @@ public class IsometrikFlutterCallPlugin: NSObject, FlutterPlugin, FlutterStreamH
         hardReset: hardReset
       )
       result(nil)
+    case "startIncomingRinger":
+      let args = call.arguments as? [String: Any] ?? [:]
+      IsometrikIncomingRinger.shared.start(inCall: args["inCall"] as? Bool ?? false)
+      result(nil)
+    case "stopIncomingRinger":
+      IsometrikIncomingRinger.shared.stop()
+      result(nil)
     case "getIosPushKitDiagnostics":
       let rows = IsometrikPushKitDiagnosticsStore.read()
       result(Self.sanitizeForStandardMessageCodec(rows))

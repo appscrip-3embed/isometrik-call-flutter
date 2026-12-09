@@ -183,7 +183,7 @@ class IsometrikCallController extends ChangeNotifier {
     bool hasTrack(Participant? participant) {
       if (participant == null) return false;
       for (final publication in participant.videoTrackPublications) {
-        if (publication.track != null) return true;
+        if (publication.track != null && !publication.muted) return true;
       }
       return false;
     }
@@ -245,11 +245,15 @@ class IsometrikCallController extends ChangeNotifier {
     return null;
   }
 
-  /// Camera video track of [participant] (screen-share tracks excluded).
+  /// Live camera track of [participant], or `null` when the camera is off.
+  ///
+  /// Turning a camera off *mutes* its publication but keeps the track object,
+  /// so muted publications must be skipped — rendering them shows a frozen
+  /// last frame instead of the camera-off tile.
   static VideoTrack? cameraTrackOf(Participant? participant) {
     if (participant == null) return null;
     for (final publication in participant.videoTrackPublications) {
-      if (publication.isScreenShare) continue;
+      if (publication.isScreenShare || publication.muted) continue;
       final track = publication.track;
       if (track is VideoTrack) return track;
     }
@@ -1179,6 +1183,8 @@ class IsometrikCallController extends ChangeNotifier {
         }
         _safeNotify();
       })
+      // Drives the speaking indicator on camera-off tiles.
+      ..on<ActiveSpeakersChangedEvent>((_) => _safeNotify())
       ..on<ParticipantConnectedEvent>((_) => _safeNotify())
       ..on<ParticipantDisconnectedEvent>((_) => _safeNotify());
   }

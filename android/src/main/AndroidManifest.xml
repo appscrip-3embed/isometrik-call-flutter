@@ -1,6 +1,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
   package="io.isometrik.isometrik_flutter_call">
   <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+  <!-- Repeating vibration while an incoming call rings. -->
+  <uses-permission android:name="android.permission.VIBRATE" />
   <!-- Screen share: Android 14+ requires a running mediaProjection foreground service. -->
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />

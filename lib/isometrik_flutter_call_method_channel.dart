@@ -121,6 +121,18 @@ class MethodChannelIsometrikFlutterCall extends IsometrikFlutterCallPlatform {
   }
 
   @override
+  Future<void> startIncomingRinger({bool inCall = false}) async {
+    await methodChannel.invokeMethod<void>('startIncomingRinger', {
+      'inCall': inCall,
+    });
+  }
+
+  @override
+  Future<void> stopIncomingRinger() async {
+    await methodChannel.invokeMethod<void>('stopIncomingRinger');
+  }
+
+  @override
   Future<void> beginIosVoipCallAudio({
     bool hasVideo = false,
     bool preferSpeaker = false,

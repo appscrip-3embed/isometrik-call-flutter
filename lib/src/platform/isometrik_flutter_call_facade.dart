@@ -134,6 +134,30 @@ class IsometrikFlutterCall {
     return IsometrikFlutterCallPlatform.instance.stopScreenCaptureService();
   }
 
+  /// iOS without CallKit: ringtone + vibration for the in-app incoming screen.
+  /// Never throws — a missing ringer must not block the incoming call.
+  Future<void> startIncomingRinger({bool inCall = false}) async {
+    try {
+      await IsometrikFlutterCallPlatform.instance.startIncomingRinger(
+        inCall: inCall,
+      );
+    } on MissingPluginException {
+      return;
+    } on PlatformException {
+      return;
+    }
+  }
+
+  Future<void> stopIncomingRinger() async {
+    try {
+      await IsometrikFlutterCallPlatform.instance.stopIncomingRinger();
+    } on MissingPluginException {
+      return;
+    } on PlatformException {
+      return;
+    }
+  }
+
   /// iOS: native VoIP audio coordinator — stable session + main-runloop watchdog.
   /// **Reuse:** Prefer these over Dart `Future.delayed` when backgrounded / locked.
   Future<void> beginIosVoipCallAudio({

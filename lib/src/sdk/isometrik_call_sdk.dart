@@ -117,7 +117,7 @@ Future<void> _invokeNativeBridgeIgnoringMissingPlugin(
 ///
 /// Use one instance per app (or inject for tests).
 class IsometrikCallSdk {
-    IsometrikCallSdk._();
+  IsometrikCallSdk._();
   static final IsometrikCallSdk _instance = IsometrikCallSdk._();
   factory IsometrikCallSdk() => _instance;
   static IsometrikCallSdk get instance => _instance;
@@ -151,7 +151,18 @@ class IsometrikCallSdk {
   StreamSubscription<IsometrikRoutedMeetingEvent>? _autoMqttSub;
   StreamSubscription<IsometrikNativeCallEvent>? _autoNativeSub;
   void Function(IsometrikCallController controller)? _onShowCallPage;
+  void Function(IsometrikIncomingCall call)? _onShowIncomingCall;
   bool _triggerPermissionsOnIncomingAccept = true;
+
+  /// Ringing call for the in-app incoming UI, or `null` when nothing rings.
+  ///
+  /// Only set when [usesInAppIncomingUi] is true. [IsometrikIncomingCallPage]
+  /// listens to this and closes itself when the caller cancels, the call is
+  /// answered elsewhere, or it times out.
+  final ValueNotifier<IsometrikIncomingCall?> inAppIncomingCall =
+      ValueNotifier<IsometrikIncomingCall?>(null);
+  Timer? _inAppIncomingTimeout;
+  bool _inAppRinging = false;
 
   /// Stored incoming meeting for use when native `callAnswered` fires.
   /// Set by [reportIncomingCallFromMeeting], consumed by auto native handler.
@@ -226,6 +237,10 @@ class IsometrikCallSdk {
 
   bool get _skipIosCallKit =>
       defaultTargetPlatform == TargetPlatform.iOS && !usesNativeCallKit;
+
+  /// True when incoming calls need the in-app incoming screen: iOS without
+  /// CallKit has no system UI, so Accept / Decline must come from Flutter.
+  bool get usesInAppIncomingUi => _skipIosCallKit;
 
   Future<bool> _canMakeOutgoingNativeCall() async {
     if (_skipIosCallKit) return true;
@@ -767,7 +782,9 @@ class IsometrikCallSdk {
         // Swift `reportOutgoingCall` success: `callAnsweredByDeviceId = ISMDeviceId` so
         // multi-device MQTT (`joinRequestAccept` / `publishingStarted`) routes correctly.
         meetingRouterContext.callAnsweredByDeviceId = deviceId;
-        await _scheduleNativeHangupIfEnabled(cfg.callHangupTimeOnNoAnswerSeconds);
+        await _scheduleNativeHangupIfEnabled(
+          cfg.callHangupTimeOnNoAnswerSeconds,
+        );
         return IsometrikSuccess(data);
     }
   }
@@ -838,7 +855,9 @@ class IsometrikCallSdk {
           metadata: <String, dynamic>{'rtcToken': rtc, 'meetingId': mid},
         );
         meetingRouterContext.callAnsweredByDeviceId = deviceId;
-        await _scheduleNativeHangupIfEnabled(cfg.callHangupTimeOnNoAnswerSeconds);
+        await _scheduleNativeHangupIfEnabled(
+          cfg.callHangupTimeOnNoAnswerSeconds,
+        );
         return IsometrikSuccess(data);
     }
   }
@@ -895,7 +914,9 @@ class IsometrikCallSdk {
           metadata: <String, dynamic>{'rtcToken': rtc, 'meetingId': mid},
         );
         meetingRouterContext.callAnsweredByDeviceId = deviceId;
-        await _scheduleNativeHangupIfEnabled(cfg.callHangupTimeOnNoAnswerSeconds);
+        await _scheduleNativeHangupIfEnabled(
+          cfg.callHangupTimeOnNoAnswerSeconds,
+        );
         meetingRouterContext.callDetailsMeetingId = mid;
         meetingRouterContext.outgoingCallPending = true;
         meetingRouterContext.nativeCallActive = true;
@@ -1128,8 +1149,10 @@ class IsometrikCallSdk {
     _incomingCallId = mid;
     _lastIncomingCallAnsweredMeetingId = null;
     _lastIncomingCallEndedMeetingId = null;
-    _pendingIncomingMeeting =
-        _mergeIncomingPendingDetail(meeting, _pendingIncomingMeeting);
+    _pendingIncomingMeeting = _mergeIncomingPendingDetail(
+      meeting,
+      _pendingIncomingMeeting,
+    );
     meetingRouterContext.callDetailsMeetingId = mid;
     meetingRouterContext.outgoingCallPending = false;
     meetingRouterContext.nativeCallActive = true;
@@ -1148,7 +1171,9 @@ class IsometrikCallSdk {
       }
       final cfg = session.configuration;
       if (cfg != null) {
-        await _scheduleNativeHangupIfEnabled(cfg.callHangupTimeOnNoAnswerSeconds);
+        await _scheduleNativeHangupIfEnabled(
+          cfg.callHangupTimeOnNoAnswerSeconds,
+        );
       }
       // Swift: after incoming CallKit succeeds, `publishMessage(.callRingingMessage)`.
       final did = session.deviceId;
@@ -1158,6 +1183,9 @@ class IsometrikCallSdk {
           deviceId: did,
           messageBody: IsometrikPublishMessage.callRinging.rawValue,
         );
+      }
+      if (usesInAppIncomingUi) {
+        _presentInAppIncoming(meeting, mid);
       }
     } catch (e) {
       debugPrint(
@@ -1213,6 +1241,7 @@ class IsometrikCallSdk {
 
     _isIncomingCallShown = false;
     _incomingCallId = null;
+    _clearInAppIncoming();
     _pendingIncomingMeeting = null;
     _lastIncomingCallAnsweredMeetingId = null;
     _lastIncomingCallEndedMeetingId = null;
@@ -1315,11 +1344,18 @@ class IsometrikCallSdk {
   /// microphone/camera permissions right after incoming call acceptance.
   ///
   /// Call after [attachMeetingRouterToMqtt].
+  ///
+  /// [onShowIncomingCall] is invoked when a call rings and the SDK has no
+  /// system incoming UI ([usesInAppIncomingUi], i.e. iOS with
+  /// `usePushKit: false`). Show [IsometrikIncomingCallPage]; without this
+  /// callback such calls ring silently.
   void enableAutoCallHandling({
     required void Function(IsometrikCallController controller) onShowCallPage,
+    void Function(IsometrikIncomingCall call)? onShowIncomingCall,
     bool triggerPermissionsOnIncomingAccept = true,
   }) {
     _onShowCallPage = onShowCallPage;
+    _onShowIncomingCall = onShowIncomingCall;
     _triggerPermissionsOnIncomingAccept = triggerPermissionsOnIncomingAccept;
 
     _autoMqttSub?.cancel();
@@ -1336,6 +1372,8 @@ class IsometrikCallSdk {
     _autoNativeSub?.cancel();
     _autoNativeSub = null;
     _onShowCallPage = null;
+    _onShowIncomingCall = null;
+    _clearInAppIncoming();
   }
 
   Future<void> _handleAutoMqttEvent(IsometrikRoutedMeetingEvent e) async {
@@ -1466,11 +1504,105 @@ class IsometrikCallSdk {
 
   Future<void> _handleAutoNativeEvent(IsometrikNativeCallEvent e) async {
     if (_skipIosCallKit && _isIosCallKitLifecycleEvent(e.type)) {
+      debugPrint('IsometrikCallSdk: ${e.type} ignored (usePushKit=false)');
+      return;
+    }
+    await _processCallEvent(e);
+  }
+
+  // ---------------------------------------------------------------------------
+  // In-app incoming UI (iOS without CallKit)
+  // ---------------------------------------------------------------------------
+
+  void _presentInAppIncoming(IsometrikMeeting meeting, String mid) {
+    final call = IsometrikIncomingCall(
+      meetingId: mid,
+      callerName: _resolveIncomingCallerName(meeting: meeting),
+      callerImageUrl: meeting.initiatorImageUrl,
+      hasVideo: meeting.indicatesVideoCall,
+      isGroupCall: _isGroupCall(primary: meeting),
+    );
+    inAppIncomingCall.value = call;
+    // CallKit's no-answer hangup is off in this mode; time out in Dart.
+    _inAppIncomingTimeout?.cancel();
+    final seconds =
+        session.configuration?.callHangupTimeOnNoAnswerSeconds ?? 60;
+    _inAppIncomingTimeout = Timer(
+      Duration(milliseconds: (seconds * 1000).round()),
+      () {
+        if (inAppIncomingCall.value?.meetingId == mid) {
+          unawaited(declineInAppIncomingCall(mid));
+        }
+      },
+    );
+    final show = _onShowIncomingCall;
+    if (show == null) {
       debugPrint(
-        'IsometrikCallSdk: ${e.type} ignored (usePushKit=false)',
+        'IsometrikCallSdk: incoming $mid has no UI — pass onShowIncomingCall '
+        'to enableAutoCallHandling when usePushKit is false on iOS',
       );
       return;
     }
+    // No CallKit ringtone in this mode — ring + vibrate natively. During call
+    // waiting the active call owns the audio session, so vibrate only.
+    _inAppRinging = true;
+    unawaited(native.startIncomingRinger(inCall: _hasCallWaitingSnapshot));
+    show(call);
+  }
+
+  void _clearInAppIncoming() {
+    _inAppIncomingTimeout?.cancel();
+    _inAppIncomingTimeout = null;
+    _stopInAppRinger();
+    if (inAppIncomingCall.value != null) inAppIncomingCall.value = null;
+  }
+
+  /// Silences the in-app incoming ringtone/vibration without declining —
+  /// e.g. when the host could not present [IsometrikIncomingCallPage]. The
+  /// call keeps ringing for the caller until the no-answer timeout.
+  void silenceInAppIncomingRinger() => _stopInAppRinger();
+
+  void _stopInAppRinger() {
+    if (!_inAppRinging) return;
+    _inAppRinging = false;
+    unawaited(native.stopIncomingRinger());
+  }
+
+  /// Accept from the in-app incoming screen. Runs the same flow as a CallKit
+  /// answer: accept API, then [onShowCallPage] with a connecting controller.
+  Future<void> answerInAppIncomingCall(String meetingId) async {
+    final call = inAppIncomingCall.value;
+    if (call == null || call.meetingId != meetingId) return;
+    _clearInAppIncoming();
+    await _processCallEvent(
+      IsometrikNativeCallEvent(
+        type: 'callAnswered',
+        payload: <String, dynamic>{
+          'callId': meetingId,
+          'hasVideo': call.hasVideo,
+          'callerName': call.callerName,
+        },
+      ),
+    );
+  }
+
+  /// Decline from the in-app incoming screen (or no-answer timeout). Runs the
+  /// same flow as ending a ringing CallKit call: reject API + state reset.
+  Future<void> declineInAppIncomingCall(String meetingId) async {
+    final call = inAppIncomingCall.value;
+    if (call == null || call.meetingId != meetingId) return;
+    _clearInAppIncoming();
+    await _processCallEvent(
+      IsometrikNativeCallEvent(
+        type: 'callEnded',
+        payload: <String, dynamic>{'callId': meetingId},
+      ),
+    );
+  }
+
+  /// Native CallKit / ConnectionService events, also fed by the in-app
+  /// incoming screen so both paths share one accept / decline implementation.
+  Future<void> _processCallEvent(IsometrikNativeCallEvent e) async {
     if (e.type == 'incomingVoipPush') {
       final meeting = _meetingFromIncomingVoipNativeEvent(e);
       if (meeting == null) {
@@ -1479,8 +1611,7 @@ class IsometrikCallSdk {
       // Native PushKit already called `reportNewIncomingCall` when `nativeCallKitReported`
       // is true — never report again from Dart or the user sees two CallKit screens.
       var skipNativeCallKit = e.payload['nativeCallKitReported'] == true;
-      if (!skipNativeCallKit &&
-          defaultTargetPlatform == TargetPlatform.iOS) {
+      if (!skipNativeCallKit && defaultTargetPlatform == TargetPlatform.iOS) {
         skipNativeCallKit = await native.wasCallKitReportedNatively();
       }
       final callkitError = (e.payload['callkitError'] as String?)?.trim();

@@ -108,6 +108,17 @@ abstract class IsometrikFlutterCallPlatform extends PlatformInterface {
     );
   }
 
+  /// iOS without CallKit: looping ringtone + repeating vibration for the
+  /// in-app incoming screen. [inCall] = vibrate only (call waiting).
+  Future<void> startIncomingRinger({bool inCall = false}) {
+    throw UnimplementedError('startIncomingRinger() has not been implemented.');
+  }
+
+  /// Stops [startIncomingRinger]. Safe to call when idle.
+  Future<void> stopIncomingRinger() {
+    throw UnimplementedError('stopIncomingRinger() has not been implemented.');
+  }
+
   /// Cancel scheduled hangup timer.
   Future<void> cancelScheduledHangup() {
     throw UnimplementedError(

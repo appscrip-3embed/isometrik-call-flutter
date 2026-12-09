@@ -17,6 +17,9 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.util.Log
 import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationCompat
@@ -60,6 +63,7 @@ class IsometrikFlutterCallPlugin :
     private var hangupRunnable: Runnable? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private var incomingRingtone: Ringtone? = null
+    private var incomingVibrator: Vibrator? = null
     private var applicationContext: Context? = null
     private var incomingCallerName: String? = null
     private var incomingHasVideo: Boolean = false
@@ -321,6 +325,7 @@ class IsometrikFlutterCallPlugin :
     private fun startIncomingRingtone() {
         stopIncomingRingtone()
         val context = applicationContext ?: activity ?: return
+        startIncomingVibration(context)
         val uri = resolveIncomingRingtoneUri() ?: return
 
         // Ensure ringtone playback happens on the main thread.
@@ -351,12 +356,59 @@ class IsometrikFlutterCallPlugin :
     }
 
     private fun stopIncomingRingtone() {
+        stopIncomingVibration()
         try {
             incomingRingtone?.stop()
         } catch (_: Throwable) {
             // Ignore stop errors from device-specific ringtone implementations.
         } finally {
             incomingRingtone = null
+        }
+    }
+
+    // Repeating ring-style vibration (1s on / 1s off) until answered or ended.
+    // Skipped in silent mode, like the system dialer; the "ringtone" usage lets
+    // the OS apply the user's "vibrate for calls" setting.
+    private fun startIncomingVibration(context: Context) {
+        stopIncomingVibration()
+        try {
+            val audio = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            if (audio?.ringerMode == AudioManager.RINGER_MODE_SILENT) return
+            val vibrator =
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    (context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)
+                        ?.defaultVibrator
+                } else {
+                    @Suppress("DEPRECATION")
+                    context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+                } ?: return
+            if (!vibrator.hasVibrator()) return
+            val pattern = longArrayOf(0, 1000, 1000)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+                @Suppress("DEPRECATION")
+                vibrator.vibrate(VibrationEffect.createWaveform(pattern, 0), attrs)
+            } else {
+                @Suppress("DEPRECATION")
+                vibrator.vibrate(pattern, 0)
+            }
+            incomingVibrator = vibrator
+        } catch (t: Throwable) {
+            Log.w(logTag, "startIncomingVibration failed", t)
+            incomingVibrator = null
+        }
+    }
+
+    private fun stopIncomingVibration() {
+        try {
+            incomingVibrator?.cancel()
+        } catch (_: Throwable) {
+            // Ignore device-specific vibrator errors.
+        } finally {
+            incomingVibrator = null
         }
     }
 
