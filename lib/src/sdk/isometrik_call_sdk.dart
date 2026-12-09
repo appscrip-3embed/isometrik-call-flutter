@@ -724,11 +724,16 @@ class IsometrikCallSdk {
   /// Full outgoing flow: `createMeeting` → optional CallKit outgoing → schedule no-answer hangup.
   /// CallKit is skipped when [usesNativeCallKit] is false ([IsometrikCallConfiguration.usePushKit]).
   /// Mirrors Swift `ISMCallManager.createCall(callUser:conversationId:callType:)`.
+  ///
+  /// [meetingImageUrl] is sent as the meeting's `meetingImageUrl` (e.g. the
+  /// caller's avatar). Null / blank falls back to
+  /// [IsometrikCreateMeetingRequest.defaultMeetingImageUrl].
   Future<IsometrikResult<IsometrikMeeting>> createOutgoingCall({
     required String memberId,
     required IsometrikCallDisplayUser displayUser,
     String? conversationId,
     IsometrikLiveCallType callType = IsometrikLiveCallType.audioCall,
+    String? meetingImageUrl,
   }) async {
     final deviceId = session.deviceId;
     final cfg = session.configuration;
@@ -756,6 +761,7 @@ class IsometrikCallSdk {
       deviceId: deviceId,
       callType: callType,
       conversationId: conversationId,
+      meetingImageUrl: meetingImageUrl,
     );
     final created = await meetings.createMeeting(body: body);
     switch (created) {
@@ -790,11 +796,16 @@ class IsometrikCallSdk {
   }
 
   /// Creates a meeting with one or more members, then starts native CallKit (Swift `MeetingCreationViewController` + `startCall(with:callType:)`).
+  ///
+  /// [meetingImageUrl] is sent as the meeting's `meetingImageUrl` (e.g. the
+  /// group photo). Null / blank falls back to
+  /// [IsometrikCreateMeetingRequest.defaultMeetingImageUrl].
   Future<IsometrikResult<IsometrikMeeting>> createMeetingWithMembers({
     required List<String> memberIds,
     required String meetingDescription,
     IsometrikLiveCallType callType = IsometrikLiveCallType.videoCall,
     String? conversationId,
+    String? meetingImageUrl,
   }) async {
     final deviceId = session.deviceId;
     final cfg = session.configuration;
@@ -826,6 +837,7 @@ class IsometrikCallSdk {
           ? 'NA'
           : meetingDescription,
       conversationId: conversationId,
+      meetingImageUrl: meetingImageUrl,
     );
     final created = await meetings.createMeeting(body: body);
     switch (created) {
@@ -1735,7 +1747,10 @@ class IsometrikCallSdk {
             isOutgoing: false,
             hasVideo: hasVideoForUi,
             rtcToken: resolvedRtcToken,
-            peerImageUrl: pending?.initiatorImageUrl,
+            peerImageUrl: _firstNonEmpty(<String?>[
+              data.initiatorImageUrl,
+              pending?.initiatorImageUrl,
+            ]),
             initialStatus: IsometrikCallStatus.connecting,
             preflightPermissionsOnInit: _triggerPermissionsOnIncomingAccept,
           );

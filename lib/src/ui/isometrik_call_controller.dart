@@ -74,8 +74,7 @@ class IsometrikCallController extends ChangeNotifier {
   final IsometrikCallSdk sdk;
   final String meetingId;
   final String peerName;
-  final String? peerImageUrl;
-  final bool isOutgoing;
+  final String? peerImageUrl;  final bool isOutgoing;
   final bool preflightPermissionsOnInit;
   bool get shouldBlurIncomingCallByDefault =>
       !isOutgoing && sdk.blurIncomingUi;
@@ -253,6 +252,9 @@ class IsometrikCallController extends ChangeNotifier {
   static VideoTrack? cameraTrackOf(Participant? participant) {
     if (participant == null) return null;
     for (final publication in participant.videoTrackPublications) {
+      // Screen share has its own layout. A muted camera stays published, so
+      // skip it — otherwise the tile shows a frozen frame instead of the
+      // camera-off avatar.
       if (publication.isScreenShare || publication.muted) continue;
       final track = publication.track;
       if (track is VideoTrack) return track;

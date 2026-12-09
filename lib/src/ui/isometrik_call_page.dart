@@ -753,23 +753,32 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
     final remoteParticipants =
         room?.remoteParticipants.values.toList() ?? <RemoteParticipant>[];
     final isOneToOne = remoteParticipants.length <= 1;
-    final remoteTiles = <_ParticipantVideoTileData>[
-      for (var i = 0; i < remoteParticipants.length; i++)
-        _ParticipantVideoTileData(
-          label: remoteParticipants[i].identity,
-          track: _firstVideoTrack(remoteParticipants[i]),
-          identity: _TileIdentity(
-            // 1:1 — the host gave us a friendly name and photo.
-            name: isOneToOne
-                ? _ctrl.peerName
-                : _MinimizedCallWindowState._displayNameForParticipant(
-                    remoteParticipants[i],
-                    fallbackIndex: i + 1,
-                  ),
-            imageUrl: isOneToOne ? _ctrl.peerImageUrl : null,
-            isSpeaking: remoteParticipants[i].isSpeaking,
-          ),
+    // 1:1 uses the name and photo the host app passed in. Group calls only
+    // have a LiveKit display name — there is no per-participant photo.
+    _ParticipantVideoTileData remoteTileFor(int i) {
+      final participant = remoteParticipants[i];
+      final displayName = isOneToOne && _ctrl.peerName.trim().isNotEmpty
+          ? _ctrl.peerName
+          : _MinimizedCallWindowState._displayNameForParticipant(
+              participant,
+              fallbackIndex: i + 1,
+            );
+      final imageUrl = isOneToOne ? _ctrl.peerImageUrl : null;
+      return _ParticipantVideoTileData(
+        label: participant.identity,
+        track: _firstVideoTrack(participant),
+        name: displayName,
+        imageUrl: imageUrl,
+        identity: _TileIdentity(
+          name: displayName,
+          imageUrl: imageUrl,
+          isSpeaking: participant.isSpeaking,
         ),
+      );
+    }
+
+    final remoteTiles = <_ParticipantVideoTileData>[
+      for (var i = 0; i < remoteParticipants.length; i++) remoteTileFor(i),
     ];
 
     if (remoteTiles.isEmpty && _ctrl.status != IsometrikCallStatus.connected) {
@@ -800,6 +809,7 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
               ? VideoTrackRenderer(localTrack, fit: VideoViewFit.cover)
               : Container(color: Colors.black),
         ),
+        if (localTrack == null) _buildDefaultAvatar(),
 
         /// 🌫 Overlay
         Positioned.fill(
@@ -837,23 +847,21 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
     final fullScreenTrack = showLocalInFullscreen
         ? localTrack
         : remoteTile?.track;
-    final fullScreenPlaceholder = showLocalInFullscreen
-        ? 'Camera off'
-        : 'Waiting for other user to join…';
     final pipLabel = showLocalInFullscreen
         ? (remoteTile?.label ?? _ctrl.peerName)
         : 'You';
     final pipTrack = showLocalInFullscreen ? remoteTile?.track : localTrack;
-    final pipPlaceholder = showLocalInFullscreen
-        ? 'Waiting for other user to join…'
-        : 'Camera off';
     final offStyle = _cameraOffStyle(context);
-    // No remote yet → keep the "waiting" text instead of an avatar tile.
+    // No remote yet → identity stays null and the tile falls back to the
+    // profile avatar (name + photo) instead of a frozen video frame.
     final remoteIdentity = remoteTile?.identity;
     final fullScreenIdentity = showLocalInFullscreen
         ? _localIdentity
         : remoteIdentity;
     final pipIdentity = showLocalInFullscreen ? remoteIdentity : _localIdentity;
+    final remoteName = remoteTile?.name ?? _ctrl.peerName;
+    final remoteImageUrl = remoteTile?.imageUrl ?? _ctrl.peerImageUrl;
+    final selfName = _selfName;
 
     return LayoutBuilder(
       key: key,
@@ -887,7 +895,8 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
               child: _VideoTile(
                 label: fullScreenLabel,
                 track: fullScreenTrack,
-                placeholder: fullScreenPlaceholder,
+                name: showLocalInFullscreen ? selfName : remoteName,
+                imageUrl: showLocalInFullscreen ? null : remoteImageUrl,
                 borderRadius: 0,
                 showLabelPill: false,
                 ignoreVideoGestures: true,
@@ -936,7 +945,8 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
                     _VideoTile(
                       label: pipLabel,
                       track: pipTrack,
-                      placeholder: pipPlaceholder,
+                      name: showLocalInFullscreen ? remoteName : selfName,
+                      imageUrl: showLocalInFullscreen ? remoteImageUrl : null,
                       borderRadius: 16,
                       showLabelPill: false,
                       ignoreVideoGestures: true,
@@ -994,6 +1004,7 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
       _ParticipantVideoTileData(
         label: '',
         track: localTrack,
+        name: _selfName,
         identity: _localIdentity,
       ),
     ];
@@ -1020,7 +1031,8 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
                   _VideoTile(
                     label: tile.label,
                     track: tile.track,
-                    placeholder: 'Video off',
+                    name: tile.name,
+                    imageUrl: tile.imageUrl,
                     borderRadius: tileRadius,
                     // WhatsApp-like group layout: no name pill overlays on tiles.
                     showLabelPill: false,
@@ -1133,20 +1145,10 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
         alignment: Alignment.center,
         children: <Widget>[
           if (showPulse) _PulsingRing(diameter: 190),
-          Container(
-            width: 100,
-            height: 100,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: const Color(0xFF8B0054),
-              border: Border.all(color: Colors.white10, width: 1.2),
-            ),
-            alignment: Alignment.center,
-            child: Icon(
-              Icons.person_rounded,
-              size: 86,
-              color: Colors.pink.shade200,
-            ),
+          _ProfileAvatar(
+            name: _ctrl.peerName,
+            imageUrl: _ctrl.peerImageUrl,
+            size: 100,
           ),
         ],
       ),
@@ -1366,6 +1368,12 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
     );
   }
 
+  /// Local user's display name from LiveKit (initials on own camera-off tile).
+  /// Empty when unknown (avatar then shows a person icon, not "Y" for "You").
+  String get _selfName => _MinimizedCallWindowState._resolveSelfName(
+    _ctrl.liveKit.currentRoom?.localParticipant,
+  );
+
   /// Live camera track only — screen shares render in
   /// [_buildScreenShareBody]; a muted (camera-off) track returns `null`.
   VideoTrack? _firstVideoTrack(Participant? participant) =>
@@ -1484,7 +1492,7 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
             child: _VideoTile(
               label: 'You',
               track: localCamera,
-              placeholder: '',
+              name: _selfName,
               borderRadius: 14,
               showLabelPill: false,
               ignoreVideoGestures: true,
@@ -1675,11 +1683,21 @@ class _ParticipantVideoTileData {
   const _ParticipantVideoTileData({
     required this.label,
     required this.track,
+    this.name = '',
+    this.imageUrl,
     this.identity,
   });
 
   final String label;
   final VideoTrack? track;
+
+  /// Display name / photo used when [identity] is unset. [_VideoTile] then
+  /// falls back to [_ProfileAvatar] instead of a frozen video frame.
+  final String name;
+  final String? imageUrl;
+
+  /// Who this tile belongs to. With a camera-off style, [_CameraOffTile]
+  /// draws the avatar, name, and speaking indicator.
   final _TileIdentity? identity;
 }
 
@@ -1800,7 +1818,8 @@ class _VideoTile extends StatelessWidget {
   const _VideoTile({
     required this.label,
     required this.track,
-    required this.placeholder,
+    required this.name,
+    this.imageUrl,
     this.borderRadius = 14,
     this.showLabelPill = true,
     this.ignoreVideoGestures = false,
@@ -1811,7 +1830,10 @@ class _VideoTile extends StatelessWidget {
 
   final String label;
   final VideoTrack? track;
-  final String placeholder;
+
+  /// Shown as photo (if [imageUrl] loads) or initials when [track] is null.
+  final String name;
+  final String? imageUrl;
   final double borderRadius;
   final bool showLabelPill;
   final bool ignoreVideoGestures;
@@ -1844,26 +1866,23 @@ class _VideoTile extends StatelessWidget {
               child: VideoTrackRenderer(track!, fit: VideoViewFit.cover),
             )
           else
-            Center(
-              child: Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 14,
-                  vertical: 8,
-                ),
-                decoration: BoxDecoration(
-                  color: Colors.black.withValues(alpha: 0.45),
-                  borderRadius: BorderRadius.circular(16),
-                ),
-                child: Text(
-                  placeholder,
-                  style: const TextStyle(
-                    color: Colors.white70,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w500,
+            LayoutBuilder(
+              builder: (BuildContext context, BoxConstraints constraints) {
+                final size = (constraints.biggest.shortestSide * 0.42).clamp(
+                  32.0,
+                  120.0,
+                );
+                return ColoredBox(
+                  color: const Color(0xFF141A23),
+                  child: Center(
+                    child: _ProfileAvatar(
+                      name: name,
+                      imageUrl: imageUrl,
+                      size: size,
+                    ),
                   ),
-                  textAlign: TextAlign.center,
-                ),
-              ),
+                );
+              },
             ),
           if (showLabelPill)
             Positioned(
@@ -2192,7 +2211,11 @@ class _MinimizedCallWindowState extends State<_MinimizedCallWindow>
             borderRadius: BorderRadius.circular(16),
             child: remoteTrack != null
                 ? VideoTrackRenderer(remoteTrack, fit: VideoViewFit.cover)
-                : _MiniProfileTile(name: remoteName, emphasize: true),
+                : _MiniProfileTile(
+                    name: remoteName,
+                    imageUrl: widget.controller.peerImageUrl,
+                    emphasize: true,
+                  ),
           ),
         ),
         Positioned(
@@ -2356,7 +2379,8 @@ class _MinimizedCallWindowState extends State<_MinimizedCallWindow>
   ) {
     if (publications == null) return null;
     for (final publication in publications) {
-      // Camera tiles only; a muted camera would render a frozen frame.
+      // Camera tiles only. A muted camera would render a frozen frame,
+      // so treat it as camera-off and let the tile show the avatar.
       if (publication.isScreenShare || publication.muted) continue;
       final track = publication.track;
       if (track is VideoTrack) return track;
@@ -2365,7 +2389,12 @@ class _MinimizedCallWindowState extends State<_MinimizedCallWindow>
   }
 
   static String _resolveSelfInitial(LocalParticipant? participant) {
-    if (participant == null) return 'U';
+    final name = _resolveSelfName(participant);
+    return name.isEmpty ? 'U' : _MiniProfileTile._initials(name);
+  }
+
+  static String _resolveSelfName(LocalParticipant? participant) {
+    if (participant == null) return '';
     final dynamic p = participant;
     final rawName = (p.name as String?)?.trim() ?? '';
     final rawMetadata = (p.metadata as String?)?.trim() ?? '';
@@ -2377,22 +2406,24 @@ class _MinimizedCallWindowState extends State<_MinimizedCallWindow>
     ];
     for (final candidate in candidates) {
       if (candidate.isNotEmpty && !_looksLikeId(candidate)) {
-        return _MiniProfileTile._initials(candidate);
+        return candidate;
       }
     }
-    return 'U';
+    return '';
   }
 }
 
 class _MiniProfileTile extends StatelessWidget {
   const _MiniProfileTile({
     required this.name,
+    this.imageUrl,
     this.emphasize = false,
     this.extraCount = 0,
     this.compact = false,
   });
 
   final String name;
+  final String? imageUrl;
   final bool emphasize;
   final int extraCount;
   final bool compact;
@@ -2424,18 +2455,24 @@ class _MiniProfileTile extends StatelessWidget {
         fit: StackFit.expand,
         children: <Widget>[
           Center(
-            child: CircleAvatar(
-              radius: avatarRadius,
-              backgroundColor: bg,
-              child: Text(
-                _initials(name),
-                style: TextStyle(
-                  color: Colors.white,
-                  fontSize: letterSize,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-            ),
+            child: _hasImage(imageUrl)
+                ? _ProfileAvatar(
+                    name: name,
+                    imageUrl: imageUrl,
+                    size: avatarRadius * 2,
+                  )
+                : CircleAvatar(
+                    radius: avatarRadius,
+                    backgroundColor: bg,
+                    child: Text(
+                      _initials(name),
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: letterSize,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
           ),
           if (extraCount > 0)
             compact
@@ -2504,6 +2541,67 @@ class _MiniProfileTile extends StatelessWidget {
     ];
     final index = seed.hashCode.abs() % colors.length;
     return colors[index];
+  }
+}
+
+bool _hasImage(String? url) => url != null && url.trim().isNotEmpty;
+
+/// Circular profile avatar: the host-app photo when [imageUrl] is set and
+/// loads, otherwise the name's initials on a name-seeded colour (the same
+/// palette as the minimized window). While the photo loads, or if it fails,
+/// the initials stay visible. Falls back to a person icon when [name] is empty.
+class _ProfileAvatar extends StatelessWidget {
+  const _ProfileAvatar({required this.name, this.imageUrl, this.size = 100});
+
+  final String name;
+  final String? imageUrl;
+  final double size;
+
+  static String _initialsOf(String value) {
+    final parts = value
+        .trim()
+        .split(RegExp(r'\s+'))
+        .where((p) => p.isNotEmpty)
+        .toList();
+    if (parts.isEmpty) return '';
+    final first = parts.first.characters.first;
+    if (parts.length == 1) return first.toUpperCase();
+    return (first + parts.last.characters.first).toUpperCase();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final initials = _initialsOf(name);
+    final url = imageUrl?.trim() ?? '';
+    return Container(
+      width: size,
+      height: size,
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        border: Border.all(color: Colors.white10, width: 1.2),
+      ),
+      child: CircleAvatar(
+        radius: size / 2,
+        backgroundColor: _MiniProfileTile._avatarColor(name),
+        foregroundImage: url.isEmpty ? null : NetworkImage(url),
+        // Keep initials on error instead of throwing.
+        onForegroundImageError: url.isEmpty ? null : (_, _) {},
+        child: initials.isEmpty
+            ? Icon(
+                Icons.person_rounded,
+                size: size * 0.6,
+                color: Colors.white70,
+              )
+            : Text(
+                initials,
+                style: TextStyle(
+                  color: Colors.white,
+                  fontSize: size * 0.38,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+      ),
+    );
   }
 }
 
