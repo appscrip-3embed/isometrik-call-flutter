@@ -125,6 +125,15 @@ class IsometrikFlutterCall {
     return IsometrikFlutterCallPlatform.instance.cancelScheduledHangup();
   }
 
+  /// Android: `mediaProjection` foreground service for screen share (API 34+).
+  Future<void> startScreenCaptureService() {
+    return IsometrikFlutterCallPlatform.instance.startScreenCaptureService();
+  }
+
+  Future<void> stopScreenCaptureService() {
+    return IsometrikFlutterCallPlatform.instance.stopScreenCaptureService();
+  }
+
   /// iOS: native VoIP audio coordinator — stable session + main-runloop watchdog.
   /// **Reuse:** Prefer these over Dart `Future.delayed` when backgrounded / locked.
   Future<void> beginIosVoipCallAudio({

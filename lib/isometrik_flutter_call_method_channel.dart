@@ -111,6 +111,16 @@ class MethodChannelIsometrikFlutterCall extends IsometrikFlutterCallPlatform {
   }
 
   @override
+  Future<void> startScreenCaptureService() async {
+    await methodChannel.invokeMethod<void>('startScreenCaptureService');
+  }
+
+  @override
+  Future<void> stopScreenCaptureService() async {
+    await methodChannel.invokeMethod<void>('stopScreenCaptureService');
+  }
+
+  @override
   Future<void> beginIosVoipCallAudio({
     bool hasVideo = false,
     bool preferSpeaker = false,

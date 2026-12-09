@@ -92,6 +92,22 @@ abstract class IsometrikFlutterCallPlatform extends PlatformInterface {
     throw UnimplementedError('scheduleHangup() has not been implemented.');
   }
 
+  /// Android: start the `mediaProjection` foreground service required by
+  /// Android 14+ before screen capture begins. Call after the user grants the
+  /// capture consent dialog. Not used on iOS (ReplayKit broadcast extension).
+  Future<void> startScreenCaptureService() {
+    throw UnimplementedError(
+      'startScreenCaptureService() has not been implemented.',
+    );
+  }
+
+  /// Android: stop the screen-capture foreground service. Safe to call when idle.
+  Future<void> stopScreenCaptureService() {
+    throw UnimplementedError(
+      'stopScreenCaptureService() has not been implemented.',
+    );
+  }
+
   /// Cancel scheduled hangup timer.
   Future<void> cancelScheduledHangup() {
     throw UnimplementedError(

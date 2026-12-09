@@ -22,6 +22,7 @@ class IsometrikCallPageConfig {
     this.showEncryptionLabel = true,
     this.encryptionLabelText = 'End-to-end encrypted',
     this.showVideoUpgradeButton = true,
+    this.showScreenShareButton = true,
     this.showMeetingIdDebug = false,
     this.autoPopOnEnded = true,
     this.autoPopDelay = const Duration(seconds: 2),
@@ -45,6 +46,12 @@ class IsometrikCallPageConfig {
 
   /// Show the "Request video call" button when audio-only and connected.
   final bool showVideoUpgradeButton;
+
+  /// Show the screen-share button in the default control bar (Android / iOS).
+  ///
+  /// iOS also needs a Broadcast Upload Extension in the host app — see
+  /// INTEGRATION.md "Screen sharing".
+  final bool showScreenShareButton;
 
   /// Show the raw meetingId below the peer name (debug / diagnostics).
   final bool showMeetingIdDebug;
@@ -481,7 +488,9 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
     final videoReq = _ctrl.videoUpgradeRequest;
     final isEnded = _ctrl.status == IsometrikCallStatus.ended;
     final permissionBlocked = _ctrl.hasMissingPermissions;
-    final showVideoLayout = _ctrl.hasVideo;
+    final remoteShare = _ctrl.remoteScreenShare;
+    // A remote screen share is shown even in audio calls.
+    final showVideoLayout = _ctrl.hasVideo || remoteShare != null;
     // && _ctrl.hasAnyVideoStreaming;
     final mediaPadding = MediaQuery.paddingOf(context);
     final topInset = mediaPadding.top;
@@ -502,7 +511,13 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
                 duration: const Duration(milliseconds: 280),
                 switchInCurve: Curves.easeOutCubic,
                 switchOutCurve: Curves.easeInCubic,
-                child: showVideoLayout
+                child: remoteShare != null
+                    ? _buildScreenShareBody(
+                        key: const ValueKey('screen_share_layout'),
+                        share: remoteShare,
+                        bottomInset: bottomInset,
+                      )
+                    : showVideoLayout
                     ? _buildVideoCallBody(key: const ValueKey('video_layout'))
                     : _buildAudioCallBody(key: const ValueKey('audio_layout')),
               ),
@@ -576,6 +591,13 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
             //     bottom: 138,
             //     child: _buildVideoUpgradeRequestButton(),
             //   ),
+            if (_ctrl.isScreenSharing && !isEnded)
+              Positioned(
+                left: 12,
+                right: 12,
+                bottom: bottomInset + 112,
+                child: _buildLocalScreenShareBanner(),
+              ),
             Positioned(
               left: 12,
               right: 12,
@@ -1194,6 +1216,11 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
   Widget _buildModernControls(bool isEnded, bool permissionBlocked) {
     final isDisabled = isEnded || permissionBlocked;
     final canToggleVideo = _ctrl.hasVideo;
+    final shareDisabled =
+        isDisabled ||
+        _ctrl.isScreenShareBusy ||
+        _ctrl.status != IsometrikCallStatus.connected ||
+        _ctrl.liveKit.currentRoom == null;
     return _CallControlBar(
       items: <_CallControlItem>[
         _CallControlItem(
@@ -1237,6 +1264,15 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
               ? null
               : () => _runAction(_ctrl.toggleMute, label: 'toggle_mute'),
         ),
+        if (_cfg.showScreenShareButton && _ctrl.isScreenShareSupported)
+          _CallControlItem(
+            icon: _ctrl.isScreenSharing
+                ? Icons.stop_screen_share_rounded
+                : Icons.screen_share_rounded,
+            isActive: _ctrl.isScreenSharing,
+            isDisabled: shareDisabled,
+            onTap: shareDisabled ? null : _toggleScreenShare,
+          ),
         _CallControlItem(
           icon: Icons.call_end_rounded,
           isDanger: true,
@@ -1249,13 +1285,147 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
     );
   }
 
-  VideoTrack? _firstVideoTrack(Participant? participant) {
-    if (participant == null) return null;
-    for (final publication in participant.videoTrackPublications) {
-      final track = publication.track;
-      if (track is VideoTrack) return track;
-    }
-    return null;
+  /// Camera track only — screen shares render in [_buildScreenShareBody].
+  VideoTrack? _firstVideoTrack(Participant? participant) =>
+      IsometrikCallController.cameraTrackOf(participant);
+
+  void _toggleScreenShare() {
+    _runAction(() async {
+      final message = await _ctrl.toggleScreenShare();
+      if (message == null || !mounted) return;
+      ScaffoldMessenger.maybeOf(context)
+        ?..hideCurrentSnackBar()
+        ..showSnackBar(SnackBar(content: Text(message)));
+    }, label: 'toggle_screen_share');
+  }
+
+  String _presenterName(RemoteParticipant participant) {
+    final remotes = _ctrl.liveKit.currentRoom?.remoteParticipants.length ?? 0;
+    // 1:1 — the host app already gave us a friendly peer name.
+    if (remotes <= 1 && _ctrl.peerName.trim().isNotEmpty) return _ctrl.peerName;
+    return _MinimizedCallWindowState._displayNameForParticipant(
+      participant,
+      fallbackIndex: 1,
+    );
+  }
+
+  /// Remote participant is presenting: shared screen fills the view (contain,
+  /// so nothing is cropped) with the local camera as a small preview.
+  Widget _buildScreenShareBody({
+    Key? key,
+    required ({RemoteParticipant participant, VideoTrack track}) share,
+    required double bottomInset,
+  }) {
+    final room = _ctrl.liveKit.currentRoom;
+    final localCamera = _ctrl.isLocalVideoEnabled
+        ? _firstVideoTrack(room?.localParticipant)
+        : null;
+    final topInset = MediaQuery.paddingOf(context).top;
+    return Stack(
+      key: key,
+      fit: StackFit.expand,
+      children: <Widget>[
+        const ColoredBox(color: Colors.black),
+        Padding(
+          padding: EdgeInsets.only(top: topInset + 96, bottom: bottomInset + 104),
+          child: VideoTrackRenderer(
+            share.track,
+            key: ValueKey<String>('screen_${share.track.sid}'),
+            fit: VideoViewFit.contain,
+          ),
+        ),
+        Positioned(
+          top: topInset + 100,
+          left: 0,
+          right: 0,
+          child: Center(
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              decoration: BoxDecoration(
+                color: Colors.black.withValues(alpha: 0.55),
+                borderRadius: BorderRadius.circular(20),
+                border: Border.all(color: Colors.white24),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  const Icon(
+                    Icons.screen_share_rounded,
+                    color: Colors.white,
+                    size: 16,
+                  ),
+                  const SizedBox(width: 6),
+                  Flexible(
+                    child: Text(
+                      '${_presenterName(share.participant)} is presenting',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(color: Colors.white, fontSize: 13),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+        if (localCamera != null)
+          Positioned(
+            right: 16,
+            bottom: bottomInset + 116,
+            width: 96,
+            height: 140,
+            child: _VideoTile(
+              label: 'You',
+              track: localCamera,
+              placeholder: '',
+              borderRadius: 14,
+              showLabelPill: false,
+              ignoreVideoGestures: true,
+            ),
+          ),
+      ],
+    );
+  }
+
+  /// Shown on the sharer's device. We never render our own screen back
+  /// (infinite mirror); just make the state obvious with a quick Stop.
+  Widget _buildLocalScreenShareBanner() {
+    return Center(
+      child: Material(
+        color: Colors.black.withValues(alpha: 0.6),
+        borderRadius: BorderRadius.circular(24),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(14, 6, 6, 6),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              const Icon(
+                Icons.screen_share_rounded,
+                color: Colors.greenAccent,
+                size: 18,
+              ),
+              const SizedBox(width: 8),
+              const Text(
+                "You're sharing your screen",
+                style: TextStyle(color: Colors.white, fontSize: 13),
+              ),
+              const SizedBox(width: 10),
+              TextButton(
+                onPressed: _ctrl.isScreenShareBusy ? null : _toggleScreenShare,
+                style: TextButton.styleFrom(
+                  backgroundColor: Colors.red,
+                  foregroundColor: Colors.white,
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  shape: const StadiumBorder(),
+                ),
+                child: const Text('Stop'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 
   Widget _buildTopSection({required bool showVideoLayout}) {
@@ -1717,11 +1887,13 @@ class _MinimizedCallWindowState extends State<_MinimizedCallWindow>
     final selfInitial = _resolveSelfInitial(room?.localParticipant);
     final remoteParticipants =
         room?.remoteParticipants.values.toList() ?? <RemoteParticipant>[];
-    final primaryRemoteTrack = remoteParticipants.isEmpty
-        ? null
-        : _firstParticipantTrack(
-            remoteParticipants.first.videoTrackPublications,
-          );
+    final primaryRemoteTrack =
+        controller.remoteScreenShare?.track ??
+        (remoteParticipants.isEmpty
+            ? null
+            : _firstParticipantTrack(
+                remoteParticipants.first.videoTrackPublications,
+              ));
     final remoteNames = <String>[
       for (var i = 0; i < remoteParticipants.length; i++)
         _displayNameForParticipant(remoteParticipants[i], fallbackIndex: i + 1),
@@ -1946,6 +2118,7 @@ class _MinimizedCallWindowState extends State<_MinimizedCallWindow>
   ) {
     if (publications == null) return null;
     for (final publication in publications) {
+      if (publication.isScreenShare) continue; // camera tiles only
       final track = publication.track;
       if (track is VideoTrack) return track;
     }

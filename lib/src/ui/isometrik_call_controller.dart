@@ -3,6 +3,9 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:livekit_client/livekit_client.dart';
+// Not exported from the barrel; same import the LiveKit example app uses.
+// ignore: implementation_imports
+import 'package:livekit_client/src/managers/broadcast_manager.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 import '../api/isometrik_api_error.dart';
@@ -193,6 +196,70 @@ class IsometrikCallController extends ChangeNotifier {
   }
 
   // ---------------------------------------------------------------------------
+  // Screen share
+  // ---------------------------------------------------------------------------
+
+  bool _screenShareBusy = false;
+
+  /// True while a start/stop screen-share request is in flight.
+  bool get isScreenShareBusy => _screenShareBusy;
+
+  /// Android `mediaProjection` foreground service is running (API 34+ requirement).
+  bool _androidCaptureServiceRunning = false;
+
+  /// Screen share is available on Android (MediaProjection) and iOS
+  /// (ReplayKit broadcast extension configured by the host app).
+  bool get isScreenShareSupported =>
+      !kIsWeb &&
+      (defaultTargetPlatform == TargetPlatform.android ||
+          defaultTargetPlatform == TargetPlatform.iOS);
+
+  /// True when this device is sharing its screen (track published, or the iOS
+  /// system broadcast is running and LiveKit is about to publish).
+  bool get isScreenSharing {
+    final local = _liveKit.currentRoom?.localParticipant;
+    if (local?.isScreenShareEnabled() ?? false) return true;
+    return defaultTargetPlatform == TargetPlatform.iOS &&
+        BroadcastManager().isBroadcasting;
+  }
+
+  /// First remote participant currently presenting a screen, with its track.
+  ({RemoteParticipant participant, VideoTrack track})? get remoteScreenShare {
+    final room = _liveKit.currentRoom;
+    if (room == null) return null;
+    for (final participant in room.remoteParticipants.values) {
+      final track = screenShareTrackOf(participant);
+      if (track != null) return (participant: participant, track: track);
+    }
+    return null;
+  }
+
+  /// Screen-share video track of [participant] when published and unmuted.
+  static VideoTrack? screenShareTrackOf(Participant? participant) {
+    if (participant == null) return null;
+    for (final publication in participant.videoTrackPublications) {
+      if (!publication.isScreenShare || publication.muted) continue;
+      final track = publication.track;
+      if (track is VideoTrack) return track;
+    }
+    return null;
+  }
+
+  /// Camera video track of [participant] (screen-share tracks excluded).
+  static VideoTrack? cameraTrackOf(Participant? participant) {
+    if (participant == null) return null;
+    for (final publication in participant.videoTrackPublications) {
+      if (publication.isScreenShare) continue;
+      final track = publication.track;
+      if (track is VideoTrack) return track;
+    }
+    return null;
+  }
+
+  static const ScreenShareCaptureOptions _screenShareCaptureOptions =
+      IsometrikLiveKitSessionManager.screenShareCaptureOptions;
+
+  // ---------------------------------------------------------------------------
   // Video upgrade (mirrors Swift ISMExpandableCallControlsViewDelegate)
   // ---------------------------------------------------------------------------
 
@@ -216,7 +283,9 @@ class IsometrikCallController extends ChangeNotifier {
 
   StreamSubscription<IsometrikRoutedMeetingEvent>? _mqttSub;
   StreamSubscription<IsometrikNativeCallEvent>? _nativeSub;
+  EventsListener<RoomEvent>? _roomListener;
   bool _endedCleanupStarted = false;
+  bool _disposed = false;
 
   /// Dedupes overlapping [refreshIosAudioAfterAppForegrounded] / `iosAppBecameActive` bursts.
   DateTime? _lastIosForegroundAudioRefresh;
@@ -233,6 +302,9 @@ class IsometrikCallController extends ChangeNotifier {
 
     _mqttSub = sdk.meetingRouter.events.listen(_onMqttEvent);
     _nativeSub = sdk.native.events.listen(_onNativeEvent);
+    if (defaultTargetPlatform == TargetPlatform.iOS) {
+      BroadcastManager().addListener(_onBroadcastStateChanged);
+    }
 
     // Optional SDK-level preflight so iOS system permission prompts can be
     // shown as soon as call intent starts (outgoing create / incoming accept).
@@ -413,7 +485,7 @@ class IsometrikCallController extends ChangeNotifier {
     _isMinimized = false;
     _tick?.cancel();
     try {
-      await _liveKit.disconnect();
+      await _disconnectMedia();
     } catch (_) {}
     // Idempotent on native side; safe for remote-ended and local-ended paths.
     try {
@@ -466,11 +538,12 @@ class IsometrikCallController extends ChangeNotifier {
         );
       }
       try {
-        await _liveKit.connect(
+        final room = await _liveKit.connect(
           url: url,
           token: token,
           fastPublishCamera: hasVideo,
         );
+        _bindRoomListener(room);
         // CallKit can mark the call muted before tracks exist — default mic on for UX.
         _muted = false;
         notifyListeners();
@@ -852,7 +925,7 @@ class IsometrikCallController extends ChangeNotifier {
     if (_status == IsometrikCallStatus.ended) return;
     _setStatus(IsometrikCallStatus.ended);
     _isMinimized = false;
-    await _liveKit.disconnect();
+    await _disconnectMedia();
     try {
       await sdk.endNativeCall();
     } catch (_) {}
@@ -969,6 +1042,168 @@ class IsometrikCallController extends ChangeNotifier {
     return null;
   }
 
+  // ---------------------------------------------------------------------------
+  // Screen share
+  // ---------------------------------------------------------------------------
+
+  /// Starts or stops sharing this device's screen.
+  ///
+  /// Returns a short user-facing message when the request could not be
+  /// completed (e.g. consent denied), otherwise `null`.
+  Future<String?> toggleScreenShare() =>
+      setScreenShareEnabled(!isScreenSharing);
+
+  /// Android: MediaProjection consent → `mediaProjection` foreground service →
+  /// publish. iOS: opens the ReplayKit broadcast picker; LiveKit publishes when
+  /// the broadcast extension starts (requires the host app's Broadcast Upload
+  /// Extension + `RTCAppGroupIdentifier` / `RTCScreenSharingExtension` keys).
+  Future<String?> setScreenShareEnabled(bool enabled) async {
+    if (!isScreenShareSupported) return 'Screen sharing is not supported here.';
+    if (_screenShareBusy) return null;
+    final local = _liveKit.currentRoom?.localParticipant;
+    if (enabled &&
+        (local == null || _status != IsometrikCallStatus.connected)) {
+      return 'Screen sharing is available once the call connects.';
+    }
+    _screenShareBusy = true;
+    _safeNotify();
+    try {
+      if (defaultTargetPlatform == TargetPlatform.iOS) {
+        return await _setIosScreenShare(enabled, local);
+      }
+      return await _setAndroidScreenShare(enabled, local);
+    } catch (e) {
+      debugPrint('IsometrikCallController: setScreenShareEnabled($enabled): $e');
+      if (enabled) await _stopAndroidCaptureService();
+      return enabled
+          ? 'Could not start screen sharing.'
+          : 'Could not stop screen sharing.';
+    } finally {
+      _screenShareBusy = false;
+      _safeNotify();
+    }
+  }
+
+  Future<String?> _setAndroidScreenShare(
+    bool enabled,
+    LocalParticipant? local,
+  ) async {
+    if (!enabled) {
+      await local?.setScreenShareEnabled(false);
+      await _stopAndroidCaptureService();
+      return null;
+    }
+    // Consent first: Android 14 refuses a mediaProjection FGS without it.
+    // ignore: experimental_member_use
+    final granted = await Hardware.instance.requestCapturePermission();
+    if (!granted) return 'Screen sharing permission was denied.';
+    // Completes only after the service called startForeground, so WebRTC's
+    // getMediaProjection does not hit the API 34+ SecurityException.
+    _androidCaptureServiceRunning = true;
+    await sdk.native.startScreenCaptureService();
+    if (_status == IsometrikCallStatus.ended) {
+      await _stopAndroidCaptureService();
+      return null;
+    }
+    await local!.setScreenShareEnabled(
+      true,
+      screenShareCaptureOptions: _screenShareCaptureOptions,
+    );
+    return null;
+  }
+
+  Future<String?> _setIosScreenShare(
+    bool enabled,
+    LocalParticipant? local,
+  ) async {
+    if (!enabled) {
+      if (!BroadcastManager().isBroadcasting) {
+        await local?.setScreenShareEnabled(false);
+        return null;
+      }
+      // Ask the extension to finish (it must observe `iOS_BroadcastRequestStop`).
+      // LiveKit unpublishes the track once the extension reports it stopped.
+      await BroadcastManager().requestStop();
+      await Future<void>.delayed(const Duration(milliseconds: 1200));
+      if (BroadcastManager().isBroadcasting) {
+        // Extension without the stop observer: fall back to the system picker.
+        await BroadcastManager().requestActivation();
+      }
+      return null;
+    }
+    // Opens the broadcast picker when not yet broadcasting.
+    await local!.setScreenShareEnabled(
+      true,
+      screenShareCaptureOptions: _screenShareCaptureOptions,
+    );
+    return null;
+  }
+
+  Future<void> _stopAndroidCaptureService() async {
+    if (!_androidCaptureServiceRunning) return;
+    _androidCaptureServiceRunning = false;
+    try {
+      await sdk.native.stopScreenCaptureService();
+    } catch (e) {
+      debugPrint('IsometrikCallController: stopScreenCaptureService: $e');
+    }
+  }
+
+  void _onBroadcastStateChanged() => _safeNotify();
+
+  /// Rebuild the call UI as soon as tracks change instead of waiting for the
+  /// 1s timer tick, and keep remote screen shares at full quality.
+  void _bindRoomListener(Room room) {
+    unawaited(_roomListener?.dispose());
+    final listener = room.createListener();
+    _roomListener = listener;
+    listener
+      ..on<TrackSubscribedEvent>((e) {
+        if (e.publication.isScreenShare) {
+          // Adaptive stream can pause a share before its tile has a size.
+          unawaited(e.publication.enable());
+          unawaited(e.publication.setVideoQuality(VideoQuality.HIGH));
+        }
+        _safeNotify();
+      })
+      ..on<TrackUnsubscribedEvent>((_) => _safeNotify())
+      ..on<TrackPublishedEvent>((_) => _safeNotify())
+      ..on<TrackUnpublishedEvent>((_) => _safeNotify())
+      ..on<TrackMutedEvent>((_) => _safeNotify())
+      ..on<TrackUnmutedEvent>((_) => _safeNotify())
+      ..on<LocalTrackPublishedEvent>((_) => _safeNotify())
+      ..on<LocalTrackUnpublishedEvent>((e) {
+        // Covers the system "Stop sharing" action and track end.
+        if (e.publication.isScreenShare) {
+          unawaited(_stopAndroidCaptureService());
+        }
+        _safeNotify();
+      })
+      ..on<ParticipantConnectedEvent>((_) => _safeNotify())
+      ..on<ParticipantDisconnectedEvent>((_) => _safeNotify());
+  }
+
+  /// Single teardown path for LiveKit media + screen-share resources.
+  Future<void> _disconnectMedia() async {
+    final listener = _roomListener;
+    _roomListener = null;
+    await listener?.dispose();
+    await _stopAndroidCaptureService();
+    // Without this the ReplayKit broadcast (red status bar) outlives the call.
+    if (defaultTargetPlatform == TargetPlatform.iOS &&
+        _liveKit.currentRoom != null &&
+        BroadcastManager().isBroadcasting) {
+      try {
+        await BroadcastManager().requestStop();
+      } catch (_) {}
+    }
+    await _liveKit.disconnect();
+  }
+
+  void _safeNotify() {
+    if (!_disposed) notifyListeners();
+  }
+
   /// Handle incoming call acceptance — call accept API, then connect media.
   /// Typically called by the SDK's auto handler; exposed for manual use.
   Future<void> handleIncomingAccepted() async {
@@ -999,13 +1234,17 @@ class IsometrikCallController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
     _tick?.cancel();
     unawaited(_mqttSub?.cancel());
     unawaited(_nativeSub?.cancel());
+    if (defaultTargetPlatform == TargetPlatform.iOS) {
+      BroadcastManager().removeListener(_onBroadcastStateChanged);
+    }
     if (sdk.meetingRouterContext.uiMeetingId == meetingId) {
       sdk.meetingRouterContext.uiMeetingId = null;
     }
-    unawaited(_liveKit.disconnect());
+    unawaited(_disconnectMedia());
     super.dispose();
   }
 }

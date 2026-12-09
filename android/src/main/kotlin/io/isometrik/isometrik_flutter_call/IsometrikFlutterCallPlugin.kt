@@ -147,6 +147,26 @@ class IsometrikFlutterCallPlugin :
 
             "clearIosPushKitDiagnostics" -> result.success(null)
 
+            "startScreenCaptureService" -> {
+                val context = applicationContext ?: activity
+                if (context == null) {
+                    result.error("no_context", "Plugin is not attached", null)
+                } else {
+                    IsometrikScreenCaptureService.start(context) { error ->
+                        if (error == null) {
+                            result.success(null)
+                        } else {
+                            result.error("screen_capture_service", error.message, null)
+                        }
+                    }
+                }
+            }
+
+            "stopScreenCaptureService" -> {
+                applicationContext?.let { IsometrikScreenCaptureService.stop(it) }
+                result.success(null)
+            }
+
             else -> result.notImplemented()
         }
     }

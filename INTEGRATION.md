@@ -264,6 +264,44 @@ final auth = await callSdk.login(email: email, password: password);
 
 ---
 
+## 7.1 Screen sharing (audio + video calls)
+
+`IsometrikCallPage` shows a screen-share button once the call is connected
+(hide it with `IsometrikCallPageConfig(showScreenShareButton: false)`).
+Custom UIs call `controller.toggleScreenShare()` / `setScreenShareEnabled(bool)`;
+both return a short message when the request fails (e.g. consent denied), else `null`.
+Remote shares appear full screen for everyone, including in audio-only calls.
+
+**Android** — nothing to add. The plugin manifest declares
+`FOREGROUND_SERVICE_MEDIA_PROJECTION` and a `mediaProjection` foreground service,
+which Android 14+ requires before capture starts. The SDK asks for consent,
+starts the service, then publishes; the service stops when sharing or the call ends.
+
+**iOS** — ReplayKit needs a **Broadcast Upload Extension** in the host app
+(LiveKit / flutter_webrtc template):
+
+1. Add the extension target (e.g. `LiveKit Broadcast Extension`) with the
+   `SampleHandler` / `SocketConnection` / `SampleUploader` sources.
+2. Put the app and the extension in the same **App Group**.
+3. Runner `Info.plist`:
+   ```xml
+   <key>RTCAppGroupIdentifier</key>
+   <string>group.your.app.group</string>
+   <key>RTCScreenSharingExtension</key>
+   <string>your.bundle.id.BroadcastExtension</string>
+   ```
+
+4. *(Recommended)* In the extension's `SampleHandler`, observe the Darwin
+   notification `iOS_BroadcastRequestStop` (posted by LiveKit's
+   `BroadcastManager().requestStop()`) and call `finishBroadcastWithError`.
+   The SDK then stops the broadcast from the Stop button and when the call
+   ends. Without it, Stop falls back to the system picker, and a broadcast left
+   running after the call ends only stops when the user taps the red status bar.
+
+Tapping share opens the system broadcast picker; LiveKit publishes once it starts.
+
+---
+
 ## 8. Checklist
 
 - [ ] `initialize` + `updateUserSession` before REST/MQTT that need user token  
@@ -273,5 +311,6 @@ final auth = await callSdk.login(email: email, password: password);
 - [ ] `attachMeetingRouterToMqtt` + listen to `meetingRouter.events`  
 - [ ] Set `uiMeetingId` / `callAnsweredByDeviceId` from your call UI  
 - [ ] `logout` or `detachMeetingRouter` when signing out  
+- [ ] iOS screen share: Broadcast Upload Extension + App Group + `RTC*` plist keys (§7.1)  
 
 For layer details, see **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
