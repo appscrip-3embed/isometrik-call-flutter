@@ -21,7 +21,9 @@ class _SettingsPageState extends State<SettingsPage> {
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) => _loadIosPushDiagnostics());
+    WidgetsBinding.instance.addPostFrameCallback(
+      (_) => _loadIosPushDiagnostics(),
+    );
   }
 
   Future<void> _loadIosPushDiagnostics() async {
@@ -30,15 +32,13 @@ class _SettingsPageState extends State<SettingsPage> {
     final rows = await c.sdk.native.getIosPushKitDiagnostics();
     if (!mounted) return;
     final enc = const JsonEncoder.withIndent('  ');
-    final lines = rows
-        .map((Map<String, dynamic> r) {
-          try {
-            return enc.convert(r);
-          } catch (_) {
-            return r.toString();
-          }
-        })
-        .toList();
+    final lines = rows.map((Map<String, dynamic> r) {
+      try {
+        return enc.convert(r);
+      } catch (_) {
+        return r.toString();
+      }
+    }).toList();
     setState(() {
       _iosPushKitDiagLines = lines;
     });
@@ -82,7 +82,9 @@ class _SettingsPageState extends State<SettingsPage> {
             style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
           ),
           if (c.recentCalls.isEmpty)
-            const ListTile(subtitle: Text('Calls you make or receive appear here'))
+            const ListTile(
+              subtitle: Text('Calls you make or receive appear here'),
+            )
           else
             for (final IsometrikCallLogEntry e in c.recentCalls.take(10))
               _CallLogTile(entry: e),
@@ -124,18 +126,18 @@ class _SettingsPageState extends State<SettingsPage> {
             subtitle: const Text('Stops MQTT → router pipeline'),
             onTap: () {
               c.sdk.detachMeetingRouter();
-              ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(content: Text('Router detached')),
-              );
+              ScaffoldMessenger.of(
+                context,
+              ).showSnackBar(const SnackBar(content: Text('Router detached')));
             },
           ),
           ListTile(
             title: const Text('Attach meeting router'),
             onTap: () {
               c.sdk.attachMeetingRouterToMqtt();
-              ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(content: Text('Router attached')),
-              );
+              ScaffoldMessenger.of(
+                context,
+              ).showSnackBar(const SnackBar(content: Text('Router attached')));
             },
           ),
           const Divider(height: 32),
@@ -184,7 +186,8 @@ class _SettingsPageState extends State<SettingsPage> {
               ),
               TextButton(
                 onPressed: () async {
-                  final ok = await showDialog<bool>(
+                  final ok =
+                      await showDialog<bool>(
                         context: context,
                         builder: (BuildContext ctx) => AlertDialog(
                           title: const Text('Clear VoIP diagnostics?'),
@@ -269,10 +272,7 @@ class _SettingsPageState extends State<SettingsPage> {
                   style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
                 ),
               ),
-              TextButton(
-                onPressed: c.clearApiLogs,
-                child: const Text('Clear'),
-              ),
+              TextButton(onPressed: c.clearApiLogs, child: const Text('Clear')),
             ],
           ),
           const Text(

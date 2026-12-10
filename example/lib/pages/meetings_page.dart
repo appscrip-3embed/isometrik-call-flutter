@@ -44,9 +44,9 @@ class _MeetingsPageState extends State<MeetingsPage> {
     final controller = await c.sdk.joinCall(meetingId: id);
     if (!mounted) return;
     if (controller == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Join failed')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('Join failed')));
       return;
     }
     await IsometrikCallPage.show(
@@ -97,76 +97,81 @@ class _MeetingsPageState extends State<MeetingsPage> {
         onRefresh: () async => _reload(),
         child: FutureBuilder<List<IsometrikMeeting>>(
           future: _future,
-          builder: (BuildContext context, AsyncSnapshot<List<IsometrikMeeting>> s) {
-            if (_future == null ||
-                (s.connectionState == ConnectionState.waiting && !s.hasData)) {
-              return const Center(child: CircularProgressIndicator());
-            }
-            if (s.hasError) {
-              return ListView(
-                physics: const AlwaysScrollableScrollPhysics(),
-                children: <Widget>[
-                  Padding(
-                    padding: const EdgeInsets.all(24),
-                    child: Text('Error: ${s.error}'),
-                  ),
-                ],
-              );
-            }
-            final list = s.data ?? <IsometrikMeeting>[];
-            if (list.isEmpty) {
-              return ListView(
-                physics: const AlwaysScrollableScrollPhysics(),
-                children: const <Widget>[
-                  SizedBox(height: 120),
-                  Center(child: Text('No meetings found.')),
-                ],
-              );
-            }
-            return ListView.builder(
-              physics: const AlwaysScrollableScrollPhysics(),
-              itemCount: list.length,
-              itemBuilder: (BuildContext context, int i) {
-                final m = list[i];
-                final id = m.meetingId ?? '';
-                final title = m.meetingDescription ?? '(no title)';
-                return Dismissible(
-                  key: ValueKey<String>(id),
-                  direction: DismissDirection.endToStart,
-                  background: Container(
-                    color: Colors.red.shade700,
-                    alignment: Alignment.centerRight,
-                    padding: const EdgeInsets.only(right: 20),
-                    child: const Icon(Icons.delete, color: Colors.white),
-                  ),
-                  confirmDismiss: (DismissDirection d) async {
-                    try {
-                      await c.leaveMeeting(id);
-                      return true;
-                    } catch (e) {
-                      if (context.mounted) {
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(content: Text('$e')),
-                        );
-                      }
-                      return false;
-                    }
+          builder:
+              (BuildContext context, AsyncSnapshot<List<IsometrikMeeting>> s) {
+                if (_future == null ||
+                    (s.connectionState == ConnectionState.waiting &&
+                        !s.hasData)) {
+                  return const Center(child: CircularProgressIndicator());
+                }
+                if (s.hasError) {
+                  return ListView(
+                    physics: const AlwaysScrollableScrollPhysics(),
+                    children: <Widget>[
+                      Padding(
+                        padding: const EdgeInsets.all(24),
+                        child: Text('Error: ${s.error}'),
+                      ),
+                    ],
+                  );
+                }
+                final list = s.data ?? <IsometrikMeeting>[];
+                if (list.isEmpty) {
+                  return ListView(
+                    physics: const AlwaysScrollableScrollPhysics(),
+                    children: const <Widget>[
+                      SizedBox(height: 120),
+                      Center(child: Text('No meetings found.')),
+                    ],
+                  );
+                }
+                return ListView.builder(
+                  physics: const AlwaysScrollableScrollPhysics(),
+                  itemCount: list.length,
+                  itemBuilder: (BuildContext context, int i) {
+                    final m = list[i];
+                    final id = m.meetingId ?? '';
+                    final title = m.meetingDescription ?? '(no title)';
+                    return Dismissible(
+                      key: ValueKey<String>(id),
+                      direction: DismissDirection.endToStart,
+                      background: Container(
+                        color: Colors.red.shade700,
+                        alignment: Alignment.centerRight,
+                        padding: const EdgeInsets.only(right: 20),
+                        child: const Icon(Icons.delete, color: Colors.white),
+                      ),
+                      confirmDismiss: (DismissDirection d) async {
+                        try {
+                          await c.leaveMeeting(id);
+                          return true;
+                        } catch (e) {
+                          if (context.mounted) {
+                            ScaffoldMessenger.of(
+                              context,
+                            ).showSnackBar(SnackBar(content: Text('$e')));
+                          }
+                          return false;
+                        }
+                      },
+                      child: ListTile(
+                        title: Text(
+                          title,
+                          style: const TextStyle(fontSize: 17),
+                        ),
+                        subtitle: Text(
+                          'id: $id',
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                        trailing: FilledButton(
+                          onPressed: () => _joinAndShowCallPage(c, m),
+                          child: const Text('Join'),
+                        ),
+                      ),
+                    );
                   },
-                  child: ListTile(
-                    title: Text(title, style: const TextStyle(fontSize: 17)),
-                    subtitle: Text(
-                      'id: $id',
-                      style: const TextStyle(fontSize: 12),
-                    ),
-                    trailing: FilledButton(
-                      onPressed: () => _joinAndShowCallPage(c, m),
-                      child: const Text('Join'),
-                    ),
-                  ),
                 );
               },
-            );
-          },
         ),
       ),
       floatingActionButton: FloatingActionButton(

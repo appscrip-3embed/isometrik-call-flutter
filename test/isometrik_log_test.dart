@@ -27,10 +27,7 @@ void main() {
 
     test('leaves ordinary text alone', () {
       expect(IsometrikLog.redact(''), '');
-      expect(
-        IsometrikLog.redact('call m1 connected'),
-        'call m1 connected',
-      );
+      expect(IsometrikLog.redact('call m1 connected'), 'call m1 connected');
     });
   });
 

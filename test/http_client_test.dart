@@ -71,7 +71,8 @@ void main() {
 
   test('server error body becomes IsometrikServerMessageError', () async {
     final client = _client(
-      (_) async => http.Response('{"error":"User not found.","errorCode":1}', 404),
+      (_) async =>
+          http.Response('{"error":"User not found.","errorCode":1}', 404),
     );
     final r = await client.sendJson(_endpoint, decode: _id);
     final error = (r as IsometrikFailure).error;

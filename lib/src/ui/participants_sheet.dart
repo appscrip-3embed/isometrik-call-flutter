@@ -84,7 +84,7 @@ class _ParticipantsSheet extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-      listenable: ctrl,
+      listenable: ctrl.stateChanges,
       builder: (BuildContext context, _) {
         final remotes =
             ctrl.liveKit.currentRoom?.remoteParticipants.values.toList() ??

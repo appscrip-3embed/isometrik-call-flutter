@@ -93,18 +93,24 @@ final class IsometrikRoutedVideoUpgradeAccepted
   const IsometrikRoutedVideoUpgradeAccepted({required super.meeting});
 }
 
-/// Sub-message `requestToSwitchToVideoCallCancelled` — the requester withdrew
-/// (or their request timed out) before it was answered.
-final class IsometrikRoutedVideoUpgradeCancelled
-    extends IsometrikRoutedMeetingEvent {
-  const IsometrikRoutedVideoUpgradeCancelled({required super.meeting});
-}
-
 /// No event produced (conditions not met) or unknown `action` — useful for logging only.
 final class IsometrikRoutedIgnored extends IsometrikRoutedMeetingEvent {
   const IsometrikRoutedIgnored({required super.meeting, this.reason});
 
   final String? reason;
+}
+
+/// Sub-message `requestToSwitchToVideoCallCancelled` — the requester withdrew
+/// (or their request timed out) before it was answered. Close any "switch to
+/// video?" prompt you show for [IsometrikRoutedVideoUpgradeRequest].
+///
+/// A subtype of [IsometrikRoutedIgnored] so existing exhaustive `switch`
+/// statements keep compiling (and treat it as before, as ignored). Match it
+/// **before** `IsometrikRoutedIgnored()` to react to it.
+final class IsometrikRoutedVideoUpgradeCancelled
+    extends IsometrikRoutedIgnored {
+  const IsometrikRoutedVideoUpgradeCancelled({required super.meeting})
+    : super(reason: 'video upgrade request cancelled by the requester');
 }
 
 /// Routes MQTT `IsometrikMeeting` payloads like Swift `ISMMQTTManager.handleTheMeetingEvents`.

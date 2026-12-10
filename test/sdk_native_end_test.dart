@@ -14,7 +14,8 @@ class _FakePlatform extends IsometrikFlutterCallPlatform
   }
 
   @override
-  Future<void> cancelScheduledHangup() async => calls.add('cancelScheduledHangup');
+  Future<void> cancelScheduledHangup() async =>
+      calls.add('cancelScheduledHangup');
 
   @override
   Future<void> startCallTone({required String tone, bool speaker = false}) =>
@@ -63,18 +64,23 @@ void main() {
       expect(sdk.isMeetingTerminated('cur-2'), isFalse);
     });
 
-    test('call waiting: ending the other call leaves the current one', () async {
-      sdk.meetingRouterContext.callDetailsMeetingId = 'active-3';
-      await sdk.endNativeCall(
-        reason: IsometrikNativeEndReason.unanswered,
-        meetingId: 'waiting-3',
-      );
-      expect(platform.calls, <String>['endCurrentCall(waiting-3, unanswered)']);
-      expect(sdk.meetingRouterContext.callDetailsMeetingId, 'active-3');
-      expect(sdk.isMeetingTerminated('waiting-3'), isTrue);
-      expect(sdk.isMeetingTerminated('active-3'), isFalse);
-      sdk.meetingRouterContext.callDetailsMeetingId = null;
-    });
+    test(
+      'call waiting: ending the other call leaves the current one',
+      () async {
+        sdk.meetingRouterContext.callDetailsMeetingId = 'active-3';
+        await sdk.endNativeCall(
+          reason: IsometrikNativeEndReason.unanswered,
+          meetingId: 'waiting-3',
+        );
+        expect(platform.calls, <String>[
+          'endCurrentCall(waiting-3, unanswered)',
+        ]);
+        expect(sdk.meetingRouterContext.callDetailsMeetingId, 'active-3');
+        expect(sdk.isMeetingTerminated('waiting-3'), isTrue);
+        expect(sdk.isMeetingTerminated('active-3'), isFalse);
+        sdk.meetingRouterContext.callDetailsMeetingId = null;
+      },
+    );
   });
 
   group('callLog', () {
@@ -100,8 +106,11 @@ void main() {
   });
 
   group('native facade', () {
-    test('tones are best-effort: a missing implementation never throws', () async {
-      await sdk.native.startCallTone(IsometrikCallTone.ringback);
-    });
+    test(
+      'tones are best-effort: a missing implementation never throws',
+      () async {
+        await sdk.native.startCallTone(IsometrikCallTone.ringback);
+      },
+    );
   });
 }

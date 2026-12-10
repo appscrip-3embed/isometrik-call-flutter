@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:isometrik_flutter_call/isometrik_flutter_call.dart';
 import 'package:isometrik_flutter_call/isometrik_flutter_call_platform_interface.dart';
@@ -26,8 +27,10 @@ class _FakePlatform extends IsometrikFlutterCallPlatform
       calls.add('route:$routeId');
 
   @override
-  Future<void> startCallTone({required String tone, bool speaker = false}) async =>
-      calls.add('tone:$tone');
+  Future<void> startCallTone({
+    required String tone,
+    bool speaker = false,
+  }) async => calls.add('tone:$tone');
 
   @override
   Future<void> stopCallTone({bool restoreAudioMode = false}) async =>
@@ -187,4 +190,29 @@ void main() {
     expect(tester.takeException(), isNull);
     await finish(tester, c);
   }, variant: desktop);
+
+  test('timer: direct listeners tick every second, stateChanges does not', () {
+    fakeAsync((async) {
+      final c = IsometrikCallController(
+        sdk: sdk,
+        meetingId: 'tick-1',
+        peerName: 'Eve',
+        isOutgoing: true,
+      );
+      var direct = 0;
+      var state = 0;
+      c.addListener(() => direct++);
+      c.stateChanges.addListener(() => state++);
+      c.debugMarkConnected();
+      async.flushMicrotasks();
+      final directAfterConnect = direct;
+      final stateAfterConnect = state;
+      expect(stateAfterConnect, greaterThan(0));
+      async.elapse(const Duration(seconds: 3));
+      expect(direct - directAfterConnect, 3);
+      expect(state, stateAfterConnect);
+      c.dispose();
+      async.flushTimers();
+    });
+  });
 }

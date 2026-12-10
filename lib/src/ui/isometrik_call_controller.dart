@@ -215,10 +215,45 @@ class IsometrikCallController extends ChangeNotifier {
   DateTime? get connectedAt => _connectedAt;
 
   /// Talk time, updated every second while connected. Bind timer labels to
-  /// this (e.g. with a `ValueListenableBuilder`): the controller itself does
-  /// not notify listeners every second, so the call screen is not rebuilt
-  /// just to move the clock.
+  /// this (e.g. with a `ValueListenableBuilder`).
   ValueListenable<Duration> get callDuration => _callDuration;
+
+  final _StateNotifier _stateChanges = _StateNotifier();
+
+  /// Like listening to the controller itself, minus the once-a-second timer
+  /// tick: fires only when call state changes. Heavy UIs (video grids) should
+  /// listen here and show the timer with [callDuration].
+  ///
+  /// Listeners added to the controller directly still get a notification
+  /// every second while connected, as before, so UIs that show [elapsed]
+  /// keep ticking.
+  Listenable get stateChanges => _stateChanges;
+
+  /// Media is up: status `connected` and the call clock starts.
+  void _markConnected() {
+    final connectedAt = DateTime.now();
+    _connectedAt = connectedAt;
+    _setStatus(IsometrikCallStatus.connected);
+
+    _tick?.cancel();
+    _callDuration.value = Duration.zero;
+    _tick = Timer.periodic(const Duration(seconds: 1), (_) {
+      _callDuration.value = DateTime.now().difference(connectedAt);
+      // Timer tick for direct listeners only ([elapsed] UIs); [stateChanges]
+      // listeners are not rebuilt by the clock.
+      if (!_disposed && hasListeners) super.notifyListeners();
+    });
+  }
+
+  /// Test hook: behave as if media just connected.
+  @visibleForTesting
+  void debugMarkConnected() => _markConnected();
+
+  @override
+  void notifyListeners() {
+    super.notifyListeners();
+    _stateChanges.notify();
+  }
 
   /// Formatted elapsed time since connected (e.g. "01:23" or "01:02:03").
   String get elapsed {
@@ -1050,15 +1085,7 @@ class IsometrikCallController extends ChangeNotifier {
     }
     if (_status == IsometrikCallStatus.ended) return;
 
-    final connectedAt = DateTime.now();
-    _connectedAt = connectedAt;
-    _setStatus(IsometrikCallStatus.connected);
-
-    _tick?.cancel();
-    _callDuration.value = Duration.zero;
-    _tick = Timer.periodic(const Duration(seconds: 1), (_) {
-      _callDuration.value = DateTime.now().difference(connectedAt);
-    });
+    _markConnected();
     unawaited(_updateOngoingCallService());
 
     // Cancel the no-answer hangup timer (mirrors Swift startTheCall).
@@ -2217,6 +2244,12 @@ class IsometrikCallController extends ChangeNotifier {
     }
     unawaited(_disconnectMedia());
     super.dispose();
+    _stateChanges.dispose();
     _callDuration.dispose();
   }
+}
+
+/// [ChangeNotifier] the controller can fire from outside the class.
+class _StateNotifier extends ChangeNotifier {
+  void notify() => notifyListeners();
 }

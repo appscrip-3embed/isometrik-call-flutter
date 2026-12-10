@@ -46,9 +46,7 @@ class _AuthGate extends StatelessWidget {
     final c = context.watch<ExampleAppController>();
     switch (c.gate) {
       case AuthGate.bootstrapping:
-        return const Scaffold(
-          body: Center(child: CircularProgressIndicator()),
-        );
+        return const Scaffold(body: Center(child: CircularProgressIndicator()));
       case AuthGate.loggedOut:
         return const LoginPage();
       case AuthGate.loggedIn:

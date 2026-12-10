@@ -22,7 +22,10 @@ Future<void> _pump(
           child: IsometrikParticipantGrid(
             tiles: _tiles(tiles),
             pinned: pinned
-                ? const ColoredBox(key: ValueKey<String>('me'), color: Colors.red)
+                ? const ColoredBox(
+                    key: ValueKey<String>('me'),
+                    color: Colors.red,
+                  )
                 : null,
           ),
         ),

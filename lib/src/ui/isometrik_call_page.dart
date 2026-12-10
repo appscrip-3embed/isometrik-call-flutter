@@ -403,7 +403,7 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _IsometrikCallViewRegistry.markVisible(_ctrl.meetingId);
-    _ctrl.addListener(_onControllerChanged);
+    _ctrl.stateChanges.addListener(_onControllerChanged);
     _noticeSub = _ctrl.notices.listen(_onNotice);
     unawaited(_requestPermissionsOnPageOpen().then((_) => initLocalCamera()));
     // CallKit end while app was backgrounded can open this route already in `ended` state.
@@ -426,7 +426,7 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _IsometrikCallViewRegistry.markHidden(_ctrl.meetingId);
-    _ctrl.removeListener(_onControllerChanged);
+    _ctrl.stateChanges.removeListener(_onControllerChanged);
     unawaited(_noticeSub?.cancel());
     _noticeTimer?.cancel();
     _disposeLocalPreviewTrack();
@@ -776,7 +776,7 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
               left: 64,
               right: 64,
               child:
-                  _cfg.headerBuilder?.call(context, _ctrl) ??
+                  _hostBuilt(_cfg.headerBuilder) ??
                   _buildTopSection(
                     showVideoLayout: showVideoLayout,
                     showGrid: showGrid,
@@ -868,7 +868,7 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
               right: 12,
               bottom: bottomInset + 28,
               child:
-                  _cfg.controlsBuilder?.call(context, _ctrl) ??
+                  _hostBuilt(_cfg.controlsBuilder) ??
                   _buildModernControls(isEnded, permissionBlocked),
             ),
             if (_showIncomingBlur && _ctrl.hasVideo)
@@ -928,8 +928,7 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
       child: Center(
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 24),
-          child:
-              _cfg.avatarBuilder?.call(context, _ctrl) ?? _buildDefaultAvatar(),
+          child: _hostBuilt(_cfg.avatarBuilder) ?? _buildDefaultAvatar(),
         ),
       ),
     );
@@ -1462,6 +1461,20 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
           ],
         ),
       ),
+    );
+  }
+
+  /// Runs a host [builder] (header / controls / avatar), rebuilt every
+  /// second as well so host widgets that show `controller.elapsed` keep
+  /// ticking. `null` when the host gave no builder.
+  Widget? _hostBuilt(
+    Widget Function(BuildContext, IsometrikCallController)? builder,
+  ) {
+    if (builder == null) return null;
+    return ValueListenableBuilder<Duration>(
+      valueListenable: _ctrl.callDuration,
+      builder: (BuildContext context, Duration _, Widget? _) =>
+          builder(context, _ctrl),
     );
   }
 
@@ -2425,7 +2438,7 @@ class _IsometrikMinimizedCallOverlay {
       }
     }
 
-    controller.addListener(onControllerChanged);
+    controller.stateChanges.addListener(onControllerChanged);
     overlay.insert(entry);
     _handles[controller.meetingId] = _OverlayHandle(
       entry: entry,
@@ -2442,7 +2455,7 @@ class _IsometrikMinimizedCallOverlay {
     final handle = _handles.remove(meetingId);
     if (handle == null) return;
     handle.deactivateEntry();
-    handle.controller.removeListener(handle.listener);
+    handle.controller.stateChanges.removeListener(handle.listener);
     // Do not dispose immediately; pending gesture callbacks can still arrive
     // for this frame and would otherwise crash with "used after disposed".
     Future<void>.microtask(handle.offset.dispose);
@@ -2519,22 +2532,22 @@ class _MinimizedCallWindowState extends State<_MinimizedCallWindow>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    widget.controller.addListener(_onControllerChanged);
+    widget.controller.stateChanges.addListener(_onControllerChanged);
   }
 
   @override
   void didUpdateWidget(covariant _MinimizedCallWindow oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != widget.controller) {
-      oldWidget.controller.removeListener(_onControllerChanged);
-      widget.controller.addListener(_onControllerChanged);
+      oldWidget.controller.stateChanges.removeListener(_onControllerChanged);
+      widget.controller.stateChanges.addListener(_onControllerChanged);
     }
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    widget.controller.removeListener(_onControllerChanged);
+    widget.controller.stateChanges.removeListener(_onControllerChanged);
     super.dispose();
   }
 

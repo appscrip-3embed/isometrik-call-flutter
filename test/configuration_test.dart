@@ -22,7 +22,10 @@ void main() {
   test('defaults: WhatsApp-style video requests, all tones, Recents on', () {
     final c = _config();
     expect(c.videoUpgradeMode, IsometrikVideoUpgradeMode.requestApproval);
-    expect(c.effectiveVideoUpgradeMode, IsometrikVideoUpgradeMode.requestApproval);
+    expect(
+      c.effectiveVideoUpgradeMode,
+      IsometrikVideoUpgradeMode.requestApproval,
+    );
     expect(c.callSounds.ringback, isTrue);
     expect(c.callSounds.busy, isTrue);
     expect(c.callSounds.callEnded, isTrue);

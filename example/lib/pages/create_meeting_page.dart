@@ -93,9 +93,9 @@ class _CreateMeetingPageState extends State<CreateMeetingPage> {
     }
     if (!mounted) return;
     if (controller == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Create call failed')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('Create call failed')));
       return;
     }
     if (!context.mounted) return;
@@ -112,7 +112,9 @@ class _CreateMeetingPageState extends State<CreateMeetingPage> {
 
   @override
   Widget build(BuildContext context) {
-    final names = _members.map((IsometrikDirectoryUser u) => u.userName).join(', ');
+    final names = _members
+        .map((IsometrikDirectoryUser u) => u.userName)
+        .join(', ');
     return Scaffold(
       appBar: AppBar(title: const Text('New meeting / call')),
       body: ListView(

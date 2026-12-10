@@ -53,7 +53,9 @@ void main() {
       final r = await repo.getMeetings();
       expect(server.last.method, 'GET');
       expect(
-        (r as IsometrikSuccess<List<IsometrikMeeting>>).data.map((m) => m.meetingId),
+        (r as IsometrikSuccess<List<IsometrikMeeting>>).data.map(
+          (m) => m.meetingId,
+        ),
         <String>['m1', 'm2'],
       );
     });
@@ -77,7 +79,10 @@ void main() {
     test('accept / reject / start publishing', () async {
       await repo.acceptCall(meetingId: 'm1', deviceId: 'd1');
       expect(server.last.url.path, '/meetings/v1/accept');
-      expect(server.lastBody, <String, dynamic>{'meetingId': 'm1', 'deviceId': 'd1'});
+      expect(server.lastBody, <String, dynamic>{
+        'meetingId': 'm1',
+        'deviceId': 'd1',
+      });
       await repo.rejectCall(meetingId: 'm1', deviceId: 'd1');
       expect(server.last.url.path, '/meetings/v1/reject');
       await repo.startPublishing(meetingId: 'm1', deviceId: 'd1');
@@ -94,7 +99,11 @@ void main() {
     test('members, eligible members and adding people', () async {
       await repo.getMeetingMembers(meetingId: 'm1');
       expect(server.last.url.queryParameters['meetingId'], 'm1');
-      await repo.getEligibleMembers(meetingId: 'm1', searchTag: ' an ', limit: 5);
+      await repo.getEligibleMembers(
+        meetingId: 'm1',
+        searchTag: ' an ',
+        limit: 5,
+      );
       expect(server.last.url.queryParameters, <String, String>{
         'meetingId': 'm1',
         'skip': '0',
@@ -125,7 +134,9 @@ void main() {
 
   group('IsometrikAuthRepository', () {
     test('authenticate uses auth headers', () async {
-      final server = _Server((_) => '{"userToken":"tok","userId":"u1","msg":"ok"}');
+      final server = _Server(
+        (_) => '{"userToken":"tok","userId":"u1","msg":"ok"}',
+      );
       final repo = IsometrikAuthRepository(server.client());
       final r = await repo.authenticate(email: 'a@b.c', password: 'pw');
       expect(server.last.headers['userSecret'], 's');
@@ -157,7 +168,10 @@ void main() {
       meetingImageUrl: '  ',
       conversationId: 'c1',
     );
-    expect(req.meetingImageUrl, IsometrikCreateMeetingRequest.defaultMeetingImageUrl);
+    expect(
+      req.meetingImageUrl,
+      IsometrikCreateMeetingRequest.defaultMeetingImageUrl,
+    );
     expect(req.toJson()['conversationId'], 'c1');
   });
 }

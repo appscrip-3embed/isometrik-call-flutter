@@ -126,7 +126,9 @@ class ExampleAppController extends ChangeNotifier {
       await prefs.setString(_kUserToken, userToken);
       await prefs.setString(_kEmail, email);
     } catch (e, st) {
-      _logApi('Persist session failed (session still active in memory): $e\n$st');
+      _logApi(
+        'Persist session failed (session still active in memory): $e\n$st',
+      );
     }
   }
 
@@ -157,10 +159,7 @@ class ExampleAppController extends ChangeNotifier {
       final uid = prefs.getString(_kUserId);
       final token = prefs.getString(_kUserToken);
       signedInEmail = prefs.getString(_kEmail);
-      if (uid != null &&
-          token != null &&
-          uid.isNotEmpty &&
-          token.isNotEmpty) {
+      if (uid != null && token != null && uid.isNotEmpty && token.isNotEmpty) {
         await sdk.updateUserSession(userId: uid, userToken: token);
         authSession = IsometrikAuthSession(
           userToken: token,

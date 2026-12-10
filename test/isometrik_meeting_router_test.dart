@@ -58,10 +58,7 @@ void main() {
       'action': 'memberLeave',
       'meetingId': 'm1',
     });
-    expect(
-      router.route(m).single,
-      isA<IsometrikRoutedMemberLeftOrRejected>(),
-    );
+    expect(router.route(m).single, isA<IsometrikRoutedMemberLeftOrRejected>());
   });
 
   group('video upgrade messages from the peer', () {
@@ -98,6 +95,13 @@ void main() {
       );
     });
 
+    test('cancelled keeps old exhaustive switches working', () {
+      final e = route('requestToSwitchToVideoCallCancelled');
+      expect(e, isA<IsometrikRoutedIgnored>());
+      expect(legacyHostSwitch(e), 'ignored');
+      expect((e as IsometrikRoutedIgnored).reason, contains('cancelled'));
+    });
+
     test('own messages and unknown bodies are ignored', () {
       expect(
         route('requestToSwitchToVideoCall', sender: 'u1'),
@@ -107,3 +111,19 @@ void main() {
     });
   });
 }
+
+/// Host apps written before `IsometrikRoutedVideoUpgradeCancelled` existed
+/// switch exhaustively over the events; this must keep compiling and treat
+/// a cancellation as ignored.
+String legacyHostSwitch(IsometrikRoutedMeetingEvent e) => switch (e) {
+  IsometrikRoutedMeetingCreated() => 'created',
+  IsometrikRoutedMeetingEnded() => 'ended',
+  IsometrikRoutedMemberLeftOrRejected() => 'left',
+  IsometrikRoutedRemotePublishingStarted() => 'publishing',
+  IsometrikRoutedLocalSessionSuperseded() => 'superseded',
+  IsometrikRoutedCallRinging() => 'ringing',
+  IsometrikRoutedVideoUpgradeRequest() => 'request',
+  IsometrikRoutedVideoUpgradeRejected() => 'rejected',
+  IsometrikRoutedVideoUpgradeAccepted() => 'accepted',
+  IsometrikRoutedIgnored() => 'ignored',
+};
