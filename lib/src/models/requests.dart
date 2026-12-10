@@ -12,13 +12,18 @@ class IsometrikCreateMeetingRequest {
     this.selfHosted = true,
     this.pushNotifications = false,
     this.metaData = const <String, String>{},
-    this.meetingImageUrl =
-        'https://d1q6f0aelx0por.cloudfront.net/product-logos/cb773227-1c2c-42a4-a527-12e6f827c1d2-elixir.png',
+    String? meetingImageUrl,
     this.hdMeeting = false,
     this.enableRecording = false,
     this.meetingType = 0,
     this.autoTerminate = true,
-  });
+  }) : meetingImageUrl = (meetingImageUrl?.trim().isNotEmpty ?? false)
+           ? meetingImageUrl!.trim()
+           : defaultMeetingImageUrl;
+
+  /// Sent when the host app gives no (or a blank) [meetingImageUrl].
+  static const String defaultMeetingImageUrl =
+      'https://d1q6f0aelx0por.cloudfront.net/product-logos/cb773227-1c2c-42a4-a527-12e6f827c1d2-elixir.png';
 
   final List<String> members;
   final String deviceId;
@@ -57,6 +62,7 @@ class IsometrikCreateMeetingRequest {
     required String deviceId,
     required IsometrikLiveCallType callType,
     String? conversationId,
+    String? meetingImageUrl,
   }) {
     return IsometrikCreateMeetingRequest(
       members: <String>[memberId],
@@ -64,6 +70,7 @@ class IsometrikCreateMeetingRequest {
       customType: callType.apiValue,
       audioOnly: callType == IsometrikLiveCallType.audioCall,
       conversationId: conversationId,
+      meetingImageUrl: meetingImageUrl,
     );
   }
 }
@@ -138,5 +145,23 @@ class IsometrikUpdateUserRequest {
   Map<String, dynamic> toJson() => <String, dynamic>{
     'addApnsDeviceToken': addApnsDeviceToken,
     'apnsDeviceToken': apnsDeviceToken,
+  };
+}
+
+/// Body for `PUT /meetings/v1/members` — add people to a running meeting.
+class IsometrikAddMeetingMembersRequest {
+  const IsometrikAddMeetingMembersRequest({
+    required this.meetingId,
+    required this.members,
+  });
+
+  final String meetingId;
+
+  /// User ids to add.
+  final List<String> members;
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'members': members,
+    'meetingId': meetingId,
   };
 }

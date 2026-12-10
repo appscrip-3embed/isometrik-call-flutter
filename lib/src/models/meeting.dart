@@ -61,12 +61,12 @@ class IsometrikMeeting {
     }
 
     final membersRaw = json['members'];
-    final rawRtcToken =
-        json['rtcToken'] ?? json['token'] ?? json['roomToken'];
+    final rawRtcToken = json['rtcToken'] ?? json['token'] ?? json['roomToken'];
     // Keep a stable call identifier across PushKit/FCM and socket/MQTT.
     // Native call actions (CallKit / Android notification) use `callId`,
     // so when both are present prefer `callId`/`call_id`.
-    final rawMeetingId = json['callId'] ??
+    final rawMeetingId =
+        json['callId'] ??
         json['call_id'] ??
         json['meetingId'] ??
         json['roomId'] ??
@@ -90,8 +90,12 @@ class IsometrikMeeting {
       }
       return null;
     }
+
     final payloadHasVideo = boolFromPayload(
-      json['hasVideo'] ?? json['has_video'] ?? json['isVideo'] ?? json['is_video'],
+      json['hasVideo'] ??
+          json['has_video'] ??
+          json['isVideo'] ??
+          json['is_video'],
     );
     // Align with iOS `resolvedVoipCallerDisplayName`: nested `user` objects are common in VoIP JSON.
     Map<String, dynamic>? userMap;
@@ -107,7 +111,8 @@ class IsometrikMeeting {
                 userMap['displayName'] ??
                 userMap['callerName'],
           );
-    final initiatorName = asString(
+    final initiatorName =
+        asString(
           json['initiatorName'] ??
               json['initiatorUserName'] ??
               json['createdByName'] ??
@@ -203,6 +208,21 @@ class IsometrikMeeting {
   final String? customType;
   final bool? audioOnly;
   final int? creationTime;
+
+  /// Group meeting title (`meetingDescription`), or null for 1:1 calls, which
+  /// always send the placeholder `'NA'`.
+  String? get groupTitle {
+    final title = meetingDescription?.trim() ?? '';
+    if (title.isEmpty || title.toUpperCase() == 'NA') return null;
+    return title;
+  }
+
+  /// True for multi-party meetings. Audio group calls are sent as `AudioCall`,
+  /// so [callType] alone can't tell — also check the group title and members.
+  bool get isGroupMeeting =>
+      callType == IsometrikLiveCallType.groupCall ||
+      groupTitle != null ||
+      (members?.length ?? 0) > 2;
 
   IsometrikLiveCallType get callType {
     final raw = (customType ?? '').trim();

@@ -2,6 +2,7 @@ import 'package:flutter/services.dart';
 
 import '../../isometrik_flutter_call_platform_interface.dart';
 import '../configuration/isometrik_call_configuration.dart';
+import '../models/audio_route.dart';
 
 /// Small UI helper for outgoing target (not the same as API `IsometrikDirectoryUser`).
 class IsometrikCallDisplayUser {
@@ -107,6 +108,17 @@ class IsometrikFlutterCall {
     return IsometrikFlutterCallPlatform.instance.setSpeaker(isSpeakerOn);
   }
 
+  /// Audio outputs available now. Empty when the platform can't list them.
+  Future<List<IsometrikAudioRoute>> getAudioRoutes() async {
+    final raw = await IsometrikFlutterCallPlatform.instance.getAudioRoutes();
+    return IsometrikAudioRoute.listFrom(raw);
+  }
+
+  /// Sends call audio to [route].
+  Future<void> setAudioRoute(IsometrikAudioRoute route) {
+    return IsometrikFlutterCallPlatform.instance.setAudioRoute(route.id);
+  }
+
   Future<bool> canMakeOutgoingCall() {
     return IsometrikFlutterCallPlatform.instance.canMakeOutgoingCall();
   }
@@ -123,6 +135,39 @@ class IsometrikFlutterCall {
 
   Future<void> cancelScheduledHangup() {
     return IsometrikFlutterCallPlatform.instance.cancelScheduledHangup();
+  }
+
+  /// Android: `mediaProjection` foreground service for screen share (API 34+).
+  Future<void> startScreenCaptureService() {
+    return IsometrikFlutterCallPlatform.instance.startScreenCaptureService();
+  }
+
+  Future<void> stopScreenCaptureService() {
+    return IsometrikFlutterCallPlatform.instance.stopScreenCaptureService();
+  }
+
+  /// iOS without CallKit: ringtone + vibration for the in-app incoming screen.
+  /// Never throws — a missing ringer must not block the incoming call.
+  Future<void> startIncomingRinger({bool inCall = false}) async {
+    try {
+      await IsometrikFlutterCallPlatform.instance.startIncomingRinger(
+        inCall: inCall,
+      );
+    } on MissingPluginException {
+      return;
+    } on PlatformException {
+      return;
+    }
+  }
+
+  Future<void> stopIncomingRinger() async {
+    try {
+      await IsometrikFlutterCallPlatform.instance.stopIncomingRinger();
+    } on MissingPluginException {
+      return;
+    } on PlatformException {
+      return;
+    }
   }
 
   /// iOS: native VoIP audio coordinator — stable session + main-runloop watchdog.
@@ -229,11 +274,10 @@ class IsometrikFlutterCall {
   }
 
   Stream<IsometrikNativeCallEvent> get events {
-    return _sharedEvents ??=
-        IsometrikFlutterCallPlatform.instance
-            .events()
-            .map(IsometrikNativeCallEvent.fromMap)
-            .asBroadcastStream();
+    return _sharedEvents ??= IsometrikFlutterCallPlatform.instance
+        .events()
+        .map(IsometrikNativeCallEvent.fromMap)
+        .asBroadcastStream();
   }
 
   /// iOS: reads a **ring buffer** in `UserDefaults` written on each VoIP push (keys only, outcomes).

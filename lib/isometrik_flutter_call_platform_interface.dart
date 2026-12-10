@@ -75,6 +75,19 @@ abstract class IsometrikFlutterCallPlatform extends PlatformInterface {
     throw UnimplementedError('setSpeaker() has not been implemented.');
   }
 
+  /// Audio outputs available right now (earpiece, speaker, AirPods, …).
+  ///
+  /// Each map has `id`, `name`, `type`
+  /// (`receiver|speaker|bluetooth|wired|car|airplay`) and `selected`.
+  Future<List<Map<Object?, Object?>>> getAudioRoutes() {
+    throw UnimplementedError('getAudioRoutes() has not been implemented.');
+  }
+
+  /// Sends call audio to the route with [routeId] (from [getAudioRoutes]).
+  Future<void> setAudioRoute(String routeId) {
+    throw UnimplementedError('setAudioRoute() has not been implemented.');
+  }
+
   /// Mirrors `ISMCallManager.canMakeAOutgoingCall()` (CXCallObserver).
   Future<bool> canMakeOutgoingCall() {
     throw UnimplementedError('canMakeOutgoingCall() has not been implemented.');
@@ -92,6 +105,33 @@ abstract class IsometrikFlutterCallPlatform extends PlatformInterface {
     throw UnimplementedError('scheduleHangup() has not been implemented.');
   }
 
+  /// Android: start the `mediaProjection` foreground service required by
+  /// Android 14+ before screen capture begins. Call after the user grants the
+  /// capture consent dialog. Not used on iOS (ReplayKit broadcast extension).
+  Future<void> startScreenCaptureService() {
+    throw UnimplementedError(
+      'startScreenCaptureService() has not been implemented.',
+    );
+  }
+
+  /// Android: stop the screen-capture foreground service. Safe to call when idle.
+  Future<void> stopScreenCaptureService() {
+    throw UnimplementedError(
+      'stopScreenCaptureService() has not been implemented.',
+    );
+  }
+
+  /// iOS without CallKit: looping ringtone + repeating vibration for the
+  /// in-app incoming screen. [inCall] = vibrate only (call waiting).
+  Future<void> startIncomingRinger({bool inCall = false}) {
+    throw UnimplementedError('startIncomingRinger() has not been implemented.');
+  }
+
+  /// Stops [startIncomingRinger]. Safe to call when idle.
+  Future<void> stopIncomingRinger() {
+    throw UnimplementedError('stopIncomingRinger() has not been implemented.');
+  }
+
   /// Cancel scheduled hangup timer.
   Future<void> cancelScheduledHangup() {
     throw UnimplementedError(
@@ -105,7 +145,9 @@ abstract class IsometrikFlutterCallPlatform extends PlatformInterface {
     bool hasVideo = false,
     bool preferSpeaker = false,
   }) {
-    throw UnimplementedError('beginIosVoipCallAudio() has not been implemented.');
+    throw UnimplementedError(
+      'beginIosVoipCallAudio() has not been implemented.',
+    );
   }
 
   /// iOS: idempotent `RTCAudioSession` tune-up. Use [hardReset] once after LiveKit local tracks exist.
@@ -114,7 +156,9 @@ abstract class IsometrikFlutterCallPlatform extends PlatformInterface {
     bool preferSpeaker = false,
     bool hardReset = false,
   }) {
-    throw UnimplementedError('refreshIosVoipCallAudio() has not been implemented.');
+    throw UnimplementedError(
+      'refreshIosVoipCallAudio() has not been implemented.',
+    );
   }
 
   /// iOS: stop native audio watchdog when the call ends.

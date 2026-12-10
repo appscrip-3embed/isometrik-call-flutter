@@ -10,6 +10,8 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.media.Ringtone
 import android.media.RingtoneManager
@@ -17,6 +19,9 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.util.Log
 import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationCompat
@@ -60,6 +65,7 @@ class IsometrikFlutterCallPlugin :
     private var hangupRunnable: Runnable? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private var incomingRingtone: Ringtone? = null
+    private var incomingVibrator: Vibrator? = null
     private var applicationContext: Context? = null
     private var incomingCallerName: String? = null
     private var incomingHasVideo: Boolean = false
@@ -67,6 +73,9 @@ class IsometrikFlutterCallPlugin :
     private var pendingIncomingNotificationAfterPermission = false
     private var configuredIncomingRingtoneUri: String? = null
     private val pendingEvents: MutableList<Map<String, Any?>> = mutableListOf()
+    private var audioDeviceCallback: AudioDeviceCallback? = null
+    private var communicationDeviceListener: Any? = null
+    private val emitAudioRoutesRunnable = Runnable { emitAudioRoutes() }
 
     companion object {
         private const val logTag = "IsometrikFlutterCall"
@@ -93,6 +102,7 @@ class IsometrikFlutterCallPlugin :
         channel.setMethodCallHandler(this)
         eventChannel.setStreamHandler(this)
         activePluginRef = WeakReference(this)
+        registerAudioRouteObservers()
     }
 
     override fun onMethodCall(
@@ -112,6 +122,10 @@ class IsometrikFlutterCallPlugin :
             "endCurrentCall" -> handleEndCurrentCall(result)
             "setMute" -> handleSetMute(call, result)
             "setSpeaker" -> handleSetSpeaker(call, result)
+            "getAudioRoutes" -> result.success(buildAudioRoutes())
+            // Selection goes through flutter_webrtc's AudioSwitch from Dart
+            // (`Hardware.selectAudioOutput`) so the two never fight over the route.
+            "setAudioRoute" -> result.success(null)
             "reportOutgoingCallConnected" -> handleReportOutgoingCallConnected(result)
             "scheduleHangup" -> handleScheduleHangup(call, result)
             "cancelScheduledHangup" -> {
@@ -146,6 +160,26 @@ class IsometrikFlutterCallPlugin :
             }
 
             "clearIosPushKitDiagnostics" -> result.success(null)
+
+            "startScreenCaptureService" -> {
+                val context = applicationContext ?: activity
+                if (context == null) {
+                    result.error("no_context", "Plugin is not attached", null)
+                } else {
+                    IsometrikScreenCaptureService.start(context) { error ->
+                        if (error == null) {
+                            result.success(null)
+                        } else {
+                            result.error("screen_capture_service", error.message, null)
+                        }
+                    }
+                }
+            }
+
+            "stopScreenCaptureService" -> {
+                applicationContext?.let { IsometrikScreenCaptureService.stop(it) }
+                result.success(null)
+            }
 
             else -> result.notImplemented()
         }
@@ -229,6 +263,131 @@ class IsometrikFlutterCallPlugin :
         result.success(null)
     }
 
+    // region Audio routes
+
+    private fun audioManager(): AudioManager? =
+        (applicationContext ?: activity)?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+
+    /**
+     * Outputs for the in-call route menu. Ids match flutter_webrtc's AudioSwitch kinds
+     * (`earpiece`, `speaker`, `bluetooth`, `wired-headset`) so Dart can pass them to
+     * `Hardware.selectAudioOutput`.
+     */
+    private fun buildAudioRoutes(): List<Map<String, Any?>> {
+        val am = audioManager() ?: return emptyList()
+        val context = applicationContext ?: activity ?: return emptyList()
+        var bluetoothName: String? = null
+        var wiredName: String? = null
+        for (device in am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
+            when (routeIdForDeviceType(device.type)) {
+                "bluetooth" -> if (bluetoothName == null) bluetoothName = device.productName?.toString()
+                "wired-headset" -> if (wiredName == null) wiredName = device.productName?.toString()
+            }
+        }
+        val selected = currentAudioRouteId(am)
+        val routes = mutableListOf<Map<String, Any?>>()
+        val hasEarpiece = context.packageManager.hasSystemFeature(PackageManager.FEATURE_TELEPHONY)
+        // A wired headset replaces the earpiece (AudioSwitch drops it too).
+        if (hasEarpiece && wiredName == null) {
+            routes.add(audioRoute("earpiece", "Phone", "receiver", selected))
+        }
+        routes.add(audioRoute("speaker", "Speaker", "speaker", selected))
+        bluetoothName?.let {
+            routes.add(audioRoute("bluetooth", it.ifBlank { "Bluetooth" }, "bluetooth", selected))
+        }
+        wiredName?.let {
+            routes.add(audioRoute("wired-headset", it.ifBlank { "Headphones" }, "wired", selected))
+        }
+        return routes
+    }
+
+    private fun audioRoute(id: String, name: String, type: String, selectedId: String) =
+        mapOf("id" to id, "name" to name, "type" to type, "selected" to (id == selectedId))
+
+    private fun routeIdForDeviceType(type: Int): String? = when (type) {
+        AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> "earpiece"
+        AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "speaker"
+        AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+        AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+        26 /* TYPE_BLE_HEADSET */,
+        27 /* TYPE_BLE_SPEAKER */ -> "bluetooth"
+        AudioDeviceInfo.TYPE_WIRED_HEADSET,
+        AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+        AudioDeviceInfo.TYPE_USB_HEADSET -> "wired-headset"
+        else -> null
+    }
+
+    @Suppress("DEPRECATION")
+    private fun currentAudioRouteId(am: AudioManager): String {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            am.communicationDevice?.let { device ->
+                routeIdForDeviceType(device.type)?.let { return it }
+            }
+        }
+        return when {
+            am.isBluetoothScoOn -> "bluetooth"
+            am.isSpeakerphoneOn -> "speaker"
+            am.isWiredHeadsetOn -> "wired-headset"
+            else -> "earpiece"
+        }
+    }
+
+    /** Debounced: AudioSwitch re-selects a device right after a connect / disconnect. */
+    private fun scheduleAudioRoutesEmit() {
+        mainHandler.removeCallbacks(emitAudioRoutesRunnable)
+        mainHandler.postDelayed(emitAudioRoutesRunnable, 400)
+    }
+
+    private fun emitAudioRoutes() {
+        // Not queued like other events: only the latest state matters.
+        val sink = eventSink ?: return
+        try {
+            sink.success(
+                mapOf(
+                    "type" to "audioRoutesChanged",
+                    "payload" to mapOf("routes" to buildAudioRoutes(), "callId" to activeCallId)
+                )
+            )
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun registerAudioRouteObservers() {
+        val am = audioManager() ?: return
+        if (audioDeviceCallback == null) {
+            val callback = object : AudioDeviceCallback() {
+                override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) =
+                    scheduleAudioRoutesEmit()
+
+                override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) =
+                    scheduleAudioRoutesEmit()
+            }
+            am.registerAudioDeviceCallback(callback, mainHandler)
+            audioDeviceCallback = callback
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && communicationDeviceListener == null) {
+            val listener = AudioManager.OnCommunicationDeviceChangedListener { scheduleAudioRoutesEmit() }
+            val ctx = applicationContext ?: return
+            am.addOnCommunicationDeviceChangedListener(ContextCompat.getMainExecutor(ctx), listener)
+            communicationDeviceListener = listener
+        }
+    }
+
+    private fun unregisterAudioRouteObservers() {
+        mainHandler.removeCallbacks(emitAudioRoutesRunnable)
+        val am = audioManager()
+        audioDeviceCallback?.let { am?.unregisterAudioDeviceCallback(it) }
+        audioDeviceCallback = null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            (communicationDeviceListener as? AudioManager.OnCommunicationDeviceChangedListener)?.let {
+                am?.removeOnCommunicationDeviceChangedListener(it)
+            }
+        }
+        communicationDeviceListener = null
+    }
+
+    // endregion
+
     private fun handleSetSpeaker(call: MethodCall, result: Result) {
         val isSpeakerOn = call.argument<Boolean>("isSpeakerOn") ?: false
         sendEvent(
@@ -301,6 +460,7 @@ class IsometrikFlutterCallPlugin :
     private fun startIncomingRingtone() {
         stopIncomingRingtone()
         val context = applicationContext ?: activity ?: return
+        startIncomingVibration(context)
         val uri = resolveIncomingRingtoneUri() ?: return
 
         // Ensure ringtone playback happens on the main thread.
@@ -331,12 +491,59 @@ class IsometrikFlutterCallPlugin :
     }
 
     private fun stopIncomingRingtone() {
+        stopIncomingVibration()
         try {
             incomingRingtone?.stop()
         } catch (_: Throwable) {
             // Ignore stop errors from device-specific ringtone implementations.
         } finally {
             incomingRingtone = null
+        }
+    }
+
+    // Repeating ring-style vibration (1s on / 1s off) until answered or ended.
+    // Skipped in silent mode, like the system dialer; the "ringtone" usage lets
+    // the OS apply the user's "vibrate for calls" setting.
+    private fun startIncomingVibration(context: Context) {
+        stopIncomingVibration()
+        try {
+            val audio = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            if (audio?.ringerMode == AudioManager.RINGER_MODE_SILENT) return
+            val vibrator =
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    (context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)
+                        ?.defaultVibrator
+                } else {
+                    @Suppress("DEPRECATION")
+                    context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+                } ?: return
+            if (!vibrator.hasVibrator()) return
+            val pattern = longArrayOf(0, 1000, 1000)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+                @Suppress("DEPRECATION")
+                vibrator.vibrate(VibrationEffect.createWaveform(pattern, 0), attrs)
+            } else {
+                @Suppress("DEPRECATION")
+                vibrator.vibrate(pattern, 0)
+            }
+            incomingVibrator = vibrator
+        } catch (t: Throwable) {
+            Log.w(logTag, "startIncomingVibration failed", t)
+            incomingVibrator = null
+        }
+    }
+
+    private fun stopIncomingVibration() {
+        try {
+            incomingVibrator?.cancel()
+        } catch (_: Throwable) {
+            // Ignore device-specific vibrator errors.
+        } finally {
+            incomingVibrator = null
         }
     }
 
@@ -600,22 +807,17 @@ class IsometrikFlutterCallPlugin :
         }
     }
 
+    /**
+     * Incoming title: the group name for a group call (never the caller, never a
+     * "(Group)" suffix), otherwise the caller name Dart resolved. 1:1 meetings
+     * always carry the placeholder description "NA", so a real title means a group.
+     */
     private fun resolveIncomingDisplayName(baseCallerName: String, metadata: Map<String, Any?>): String {
-        val isGroupCallFromMetadata = when (val raw = metadata["isGroupCall"]) {
-            is Boolean -> raw
-            is String -> raw.equals("true", ignoreCase = true) || raw == "1"
-            is Number -> raw.toInt() != 0
-            else -> false
+        for (key in listOf("meetingDescription", "groupName", "conversationTitle")) {
+            val title = (metadata[key] as? String)?.trim().orEmpty()
+            if (title.isNotEmpty() && !title.equals("NA", ignoreCase = true)) return title
         }
-        val customType = metadata["customType"]?.toString()?.trim()?.lowercase() ?: ""
-        val isGroupByType = customType == "groupcall" || customType == "group_call"
-        val isGroupCall = isGroupCallFromMetadata || isGroupByType
-        if (!isGroupCall) return baseCallerName
-        return if (baseCallerName.contains("(Group)", ignoreCase = true)) {
-            baseCallerName
-        } else {
-            "$baseCallerName (Group)"
-        }
+        return baseCallerName
     }
 
     private fun handleRequestRuntimePermissions(call: MethodCall, result: Result) {
@@ -682,6 +884,7 @@ class IsometrikFlutterCallPlugin :
         stopIncomingRingtone()
         cancelIncomingCallNotification()
         unregisterIncomingActionReceiver()
+        unregisterAudioRouteObservers()
         activePluginRef = null
         channel.setMethodCallHandler(null)
         eventChannel.setStreamHandler(null)

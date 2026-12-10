@@ -15,9 +15,11 @@ LiveKit-first call controls to Flutter applications.
   s.author           = { 'Isometrik' => 'support@isometrik.io' }
   s.source           = { :path => '.' }
   s.source_files = 'Classes/**/*'
+  # In-app incoming ringtone (iOS without CallKit, `usePushKit: false`).
+  s.resource_bundles = { 'isometrik_flutter_call_sounds' => ['Assets/*.m4a'] }
   s.dependency 'Flutter'
   # Keep in sync with flutter_webrtc’s WebRTC-SDK pin so CallKit can notify RTCAudioSession.
-  s.dependency 'WebRTC-SDK', '150.7871.01'
+  s.dependency 'WebRTC-SDK', '150.7871.09'
   s.platform = :ios, '17.0'
 
   # Flutter.framework does not contain a i386 slice.

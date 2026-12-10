@@ -1,5 +1,6 @@
 import AVFAudio
 import Foundation
+import UIKit
 import WebRTC
 
 // MARK: - Native VoIP audio (CallKit + WebRTC / LiveKit)
@@ -19,6 +20,9 @@ final class IsometrikVoipAudioCoordinator {
   private var hasVideo: Bool = false
   /// `false` = earpiece/receiver (default for audio calls). `true` = loudspeaker (typical for video).
   private var preferSpeaker: Bool = false
+  /// Input port the user picked from the route menu (receiver = built-in mic, BT / wired / car port).
+  /// `nil` = let iOS choose (newest connected device wins).
+  private var preferredInputUid: String?
   private var sessionArmed: Bool = false
   /// After LiveKit connects, only speaker route overrides are allowed — no category/mode churn.
   private var liveKitHandoff: Bool = false
@@ -73,6 +77,7 @@ final class IsometrikVoipAudioCoordinator {
 
   func endCall() {
     sessionArmed = false
+    preferredInputUid = nil
     liveKitHandoff = false
     watchdogTicks = 0
     stopWatchdog()
@@ -82,6 +87,111 @@ final class IsometrikVoipAudioCoordinator {
   func setPreferSpeaker(_ enabled: Bool) {
     preferSpeaker = enabled
     applyOutputRouteOnly(reason: "setPreferSpeaker")
+  }
+
+  // MARK: - Audio route picker
+
+  static let speakerRouteId = "speaker"
+  static let receiverRouteId = "receiver"
+
+  /// Outputs the call can use right now, for the in-call route menu.
+  /// Each entry: `id`, `name`, `type` (receiver|speaker|bluetooth|wired|car|airplay), `selected`.
+  func availableAudioRoutes() -> [[String: Any]] {
+    let session = AVAudioSession.sharedInstance()
+    let outputs = session.currentRoute.outputs
+    let inputs = session.availableInputs ?? []
+    var routes: [[String: Any]] = []
+    var seenNames = Set<String>()
+
+    // Wired headphones replace the earpiece on iOS — no receiver option then.
+    let hasWired =
+      inputs.contains { $0.portType == .headsetMic }
+      || outputs.contains { $0.portType == .headphones }
+    if UIDevice.current.userInterfaceIdiom == .phone && !hasWired {
+      routes.append([
+        "id": Self.receiverRouteId,
+        "name": UIDevice.current.model,
+        "type": "receiver",
+        "selected": outputs.contains { $0.portType == .builtInReceiver },
+      ])
+    }
+    routes.append([
+      "id": Self.speakerRouteId,
+      "name": "Speaker",
+      "type": "speaker",
+      "selected": outputs.contains { $0.portType == .builtInSpeaker },
+    ])
+
+    for port in inputs {
+      guard let type = Self.routeType(for: port.portType) else { continue }
+      seenNames.insert(port.portName)
+      let selected = outputs.contains {
+        $0.uid == port.uid
+          || ($0.portName == port.portName && Self.routeType(for: $0.portType) != nil)
+      }
+      routes.append([
+        "id": port.uid,
+        "name": port.portName,
+        "type": type,
+        "selected": selected,
+      ])
+    }
+    // Output-only devices (A2DP speakers, AirPlay, headphones without mic).
+    for port in outputs {
+      guard let type = Self.routeType(for: port.portType),
+        !seenNames.contains(port.portName)
+      else { continue }
+      seenNames.insert(port.portName)
+      routes.append([
+        "id": port.uid,
+        "name": port.portName,
+        "type": type,
+        "selected": true,
+      ])
+    }
+    return routes
+  }
+
+  /// Switches call audio to the route [id] from [availableAudioRoutes]. Returns `false` when the
+  /// route no longer exists.
+  @discardableResult
+  func selectAudioRoute(id: String) -> Bool {
+    let session = AVAudioSession.sharedInstance()
+    switch id {
+    case Self.speakerRouteId:
+      preferSpeaker = true
+      preferredInputUid = nil
+    case Self.receiverRouteId:
+      preferSpeaker = false
+      preferredInputUid = (session.availableInputs ?? [])
+        .first { $0.portType == .builtInMic }?.uid
+    default:
+      let inputs = session.availableInputs ?? []
+      let isInput = inputs.contains { $0.uid == id }
+      let isOutput = session.currentRoute.outputs.contains { $0.uid == id }
+      guard isInput || isOutput else { return false }
+      preferSpeaker = false
+      // Output-only device: clear our preference so iOS routes to it.
+      preferredInputUid = isInput ? id : nil
+    }
+    applyOutputRouteOnly(reason: "selectAudioRoute(\(id))")
+    return true
+  }
+
+  /// Route type for external devices; `nil` for the phone's own earpiece / speaker / mic.
+  private static func routeType(for portType: AVAudioSession.Port) -> String? {
+    switch portType {
+    case .bluetoothHFP, .bluetoothA2DP, .bluetoothLE:
+      return "bluetooth"
+    case .headphones, .headsetMic, .usbAudio, .lineOut:
+      return "wired"
+    case .carAudio:
+      return "car"
+    case .airPlay, .HDMI:
+      return "airplay"
+    default:
+      return nil
+    }
   }
 
   /// Whether playback is on the built-in loudspeaker (vs receiver / BT / wired headset).
@@ -155,8 +265,18 @@ final class IsometrikVoipAudioCoordinator {
   private func applyOutputRoute(on session: AVAudioSession) throws {
     if preferSpeaker {
       try session.overrideOutputAudioPort(.speaker)
+      return
+    }
+    try session.overrideOutputAudioPort(.none)
+    guard let uid = preferredInputUid else { return }
+    if let port = (session.availableInputs ?? []).first(where: { $0.uid == uid }) {
+      if session.preferredInput?.uid != uid {
+        try session.setPreferredInput(port)
+      }
     } else {
-      try session.overrideOutputAudioPort(.none)
+      // Device went away — fall back to iOS's default choice.
+      preferredInputUid = nil
+      try session.setPreferredInput(nil)
     }
   }
 
