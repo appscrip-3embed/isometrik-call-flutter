@@ -9,7 +9,7 @@ PODS:
     - WebRTC-SDK (= 150.7871.01)
   - integration_test (0.0.1):
     - Flutter
-  - isometrik_flutter_call (0.0.1):
+  - isometrik_flutter_call (1.0.0):
     - Flutter
     - WebRTC-SDK
   - livekit_client (2.13.1):
@@ -64,7 +64,7 @@ SPEC CHECKSUMS:
   Flutter: 71a624a5bc0c04062bf19101d501e466baf2fb47
   flutter_webrtc: 99283145164f482a16bf7122ef407b5d59d43158
   integration_test: 4a889634ef21a45d28d50d622cf412dc6d9f586e
-  isometrik_flutter_call: cdfa3029cf687c1eb7c8b7f3536325fc3201d967
+  isometrik_flutter_call: 3a3bda11d5e17e5103eb64cd2167c5b2214a7f90
   livekit_client: 8d11d6ce08ea4a817775ebd83353fedabd944205
   permission_handler_apple: 92d754bbaa7361d436db2d6c3c1c2a0fdcec462e
   shared_preferences_foundation: 7036424c3d8ec98dfe75ff1667cb0cd531ec82bb

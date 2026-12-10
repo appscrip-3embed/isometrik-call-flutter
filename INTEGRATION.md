@@ -11,7 +11,7 @@ Step-by-step guide to add this package to a Flutter app and wire calling, MQTT, 
 ```yaml
 # pubspec.yaml
 dependencies:
-  isometrik_flutter_call: ^0.0.1
+  isometrik_flutter_call: ^1.0.0
 ```
 
 ### From a path (monorepo / local checkout)
@@ -277,6 +277,115 @@ If incoming VoIP works in the foreground but you see `EXC_CRASH (SIGKILL)` with 
 - Avoid blocking the main thread during app startup when a VoIP push can wake the app (heavy sync I/O, large JSON parsing on the main isolate, etc.).
 - In **Xcode → Devices**, inspect console lines prefixed with **`[ISMCall]`**: `VoIP push handling …`, `reportNewIncomingCall finished …`, `VoIP PushKit completion() after …s`. If you see **`VoIP PushKit completion FALLBACK`**, CallKit did not finish within the safety window — investigate CallKit errors or main-thread contention.
 
+### 6.2 Android: ringing when the app is closed (FCM)
+
+Over MQTT, Android rings only while the app runs. To ring when it is in the
+background or killed, as WhatsApp does, send the call as a high-priority
+**Firebase Cloud Messaging data message** and pass it to the SDK.
+
+**What the SDK does:** `handleIncomingCallPush(data)` plays the ringtone and
+shows the incoming-call notification (Answer / Decline; full screen on the
+lock screen). Answer opens the app, and the call continues like any other
+incoming call: `enableAutoCallHandling`'s `onShowCallPage` gets the
+controller. Decline, the no-answer timeout and the caller hanging up stop the
+ringing and tell the server. If the app's UI is running too, it takes the call
+over, and a call delivered by both MQTT and FCM rings once.
+
+**What your app does:** the Firebase project, `google-services.json`,
+`firebase_core` / `firebase_messaging`, registering the FCM token with the
+server that sends the push, and the code below. The SDK has no Firebase
+dependency.
+
+```dart
+import 'package:firebase_core/firebase_core.dart';
+import 'package:firebase_messaging/firebase_messaging.dart';
+import 'package:isometrik_flutter_call/isometrik_flutter_call.dart';
+
+/// Runs in a separate isolate when the app is in the background or killed:
+/// nothing from main() ran here.
+@pragma('vm:entry-point')
+Future<void> onBackgroundPush(RemoteMessage message) async {
+  final sdk = IsometrikCallSdk();
+  // Optional but recommended: with a session, the caller sees "Ringing"
+  // and Decline reaches the server at once (else at the next app start).
+  final user = await loadSignedInUser(); // your own storage
+  if (user != null) {
+    await sdk.initialize(myCallConfiguration);
+    await sdk.updateUserSession(userId: user.id, userToken: user.token);
+    sdk.meetingRouterContext.currentUserId = user.id;
+  }
+  // Returns once the phone rings. Keep this handler short: firebase_messaging
+  // runs background messages one at a time.
+  await sdk.handleIncomingCallPush(message.data);
+}
+
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await Firebase.initializeApp();
+  FirebaseMessaging.onBackgroundMessage(onBackgroundPush);
+  // App in the foreground: MQTT usually delivered the call already; the SDK
+  // rings once either way.
+  FirebaseMessaging.onMessage.listen(
+    (m) => IsometrikCallSdk().handleIncomingCallPush(m.data),
+  );
+  runApp(const MyApp());
+}
+```
+
+At app start, restore the signed-in session (`initialize`,
+`updateUserSession`) and then call `enableAutoCallHandling`, before or soon
+after the first frame: Answer from the notification can be what started the
+app, and the SDK accepts that call with this session once auto handling is
+on.
+
+`handleIncomingCallPush` returns `false` for a message that is not a call (so
+you can handle your other pushes) and on iOS, where calls come through
+PushKit (§6).
+
+**The push** (from your server, or Isometrik if it sends FCM for you):
+
+- A **data** message, no `notification` block: Android shows notification
+  messages itself and never runs the handler for them in the background.
+- `android.priority: "high"`, and a short `ttl` (about the no-answer time,
+  60 s by default) so a phone that was offline does not ring for an old call.
+- The meeting fields the iOS VoIP push and the MQTT event carry: `meetingId`
+  (or `callId`), `createdBy`, `initiatorName` (shown as the caller),
+  `customType` (`AudioCall` / `VideoCall`) or `audioOnly`, `members`. Values
+  can be strings or JSON strings (FCM data values are strings), flat or under
+  one `payload` / `data` / `meeting` key.
+- **When the caller cancels**, send the same push with
+  `"action": "meetingEndedDueToNoUserPublishing"`. A closed app has no MQTT,
+  so without it the phone rings until the no-answer time.
+
+```json
+{
+  "message": {
+    "token": "<device FCM token>",
+    "android": { "priority": "high", "ttl": "60s" },
+    "data": {
+      "meetingId": "6745…",
+      "createdBy": "<caller user id>",
+      "initiatorName": "Alice",
+      "customType": "AudioCall",
+      "members": "[{\"memberId\":\"…\",\"memberName\":\"Alice\"}]"
+    }
+  }
+}
+```
+
+**Also:**
+
+- Ask for the notification permission (Android 13+) when the user signs in:
+  a killed app has no screen to ask from, and without it the call cannot
+  ring. Android 14+: see `USE_FULL_SCREEN_INTENT` in §7.7.
+- The ringtone plays from your app's process. Android may freeze or end a
+  background process; Answer, Decline and the cancel push wake it, so send
+  the cancel push.
+- Test on a real device with the app swiped away, and with the screen
+  locked. A **force-stopped** app (Settings → Force stop) gets no pushes
+  until the user opens it again; that is Android's rule. Some manufacturers
+  also stop background apps (docs/PRODUCTION_CHECKLIST.md §4).
+
 ---
 
 ## 7. Login API (optional)
@@ -508,6 +617,7 @@ Release builds log warnings and errors only.
 - [ ] `initialize` + `updateUserSession` before REST/MQTT that need user token  
 - [ ] iOS capabilities + plist usage strings  
 - [ ] `registerForVoipPushes` on iOS  
+- [ ] Android: FCM data push → `handleIncomingCallPush`, plus the end push (§6.2)  
 - [ ] `connectMqtt` after session ready  
 - [ ] `attachMeetingRouterToMqtt` + listen to `meetingRouter.events`  
 - [ ] Set `uiMeetingId` / `callAnsweredByDeviceId` from your call UI  

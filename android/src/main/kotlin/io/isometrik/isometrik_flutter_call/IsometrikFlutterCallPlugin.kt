@@ -41,11 +41,7 @@ import java.lang.ref.WeakReference
 
 internal class IsometrikIncomingActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
-        val handled = IsometrikFlutterCallPlugin.dispatchIncomingAction(intent)
-        // No engine left to end the call: at least drop the ongoing notification.
-        if (!handled && intent?.action == IsometrikOngoingCallService.ACTION_HANG_UP) {
-            IsometrikOngoingCallService.stop(context)
-        }
+        IsometrikFlutterCallPlugin.dispatchIncomingAction(context, intent)
     }
 }
 
@@ -55,7 +51,8 @@ class IsometrikFlutterCallPlugin :
     MethodCallHandler,
     EventChannel.StreamHandler,
     ActivityAware,
-    PluginRegistry.RequestPermissionsResultListener {
+    PluginRegistry.RequestPermissionsResultListener,
+    PluginRegistry.NewIntentListener {
     private lateinit var channel: MethodChannel
     private lateinit var eventChannel: EventChannel
     private var eventSink: EventChannel.EventSink? = null
@@ -64,18 +61,8 @@ class IsometrikFlutterCallPlugin :
     private var pendingPermissionResult: Result? = null
     private val permissionRequestCode = 9107
     private val notificationPermissionRequestCode = 9108
-    private var activeCallId: String? = null
-    private var outgoingCallId: String? = null
-    private var hangupRunnable: Runnable? = null
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private var incomingRingtone: Ringtone? = null
-    private var incomingVibrator: Vibrator? = null
     private var applicationContext: Context? = null
-    private var incomingCallerName: String? = null
-    private var incomingHasVideo: Boolean = false
-    private var incomingMetadata: Map<String, Any?> = emptyMap()
     private var pendingIncomingNotificationAfterPermission = false
-    private var configuredIncomingRingtoneUri: String? = null
     private val pendingEvents: MutableList<Map<String, Any?>> = mutableListOf()
     private var audioDeviceCallback: AudioDeviceCallback? = null
     private var communicationDeviceListener: Any? = null
@@ -89,16 +76,275 @@ class IsometrikFlutterCallPlugin :
         private const val actionAccept = "io.isometrik.isometrik_flutter_call.ACTION_ACCEPT_INCOMING"
         private const val actionReject = "io.isometrik.isometrik_flutter_call.ACTION_REJECT_INCOMING"
         private const val extraDecision = "decision"
+        private const val extraCallId = "callId"
+        private const val extraCallerName = "callerName"
+        private const val extraHasVideo = "hasVideo"
+        private const val extraPostedAt = "postedAt"
         private const val decisionAccept = "accept"
         private const val decisionReject = "reject"
-        @Volatile
-        private var activePluginRef: WeakReference<IsometrikFlutterCallPlugin>? = null
 
-        /** @return false when no plugin instance is attached. */
-        internal fun dispatchIncomingAction(intent: Intent?): Boolean {
-            val plugin = activePluginRef?.get() ?: return false
-            plugin.handleIncomingActionIntent(intent)
-            return true
+        /** Rings at most this long when Dart never schedules its no-answer timer. */
+        private const val fallbackRingSeconds = 60.0
+        /** Metadata key: seconds to ring before "unanswered" (not shown, not echoed). */
+        private const val ringSecondsKey = "ringSeconds"
+
+        /** An Accept older than this is a stale intent (e.g. the app restored from Recents). */
+        private const val maxAcceptAgeMillis = 3 * 60 * 1000L
+
+        // region Process-wide call state
+        //
+        // One process can run several Flutter engines: the app's UI engine and, for
+        // example, firebase_messaging's background engine that rings for an FCM push.
+        // A ringing or active call belongs to the process, so whichever engine is
+        // around can answer, end or silence it. Everything here runs on the main thread.
+
+        private val mainHandler = Handler(Looper.getMainLooper())
+        private val plugins = mutableListOf<WeakReference<IsometrikFlutterCallPlugin>>()
+        private var activeCallId: String? = null
+        private var outgoingCallId: String? = null
+
+        /** The incoming call ringing now (notification + ringtone), and the engine that reported it. */
+        private var ringingCallId: String? = null
+        private var ringReporterRef: WeakReference<IsometrikFlutterCallPlugin>? = null
+
+        /** Engines that own the "Ongoing call" service / a call tone (stopped when that engine goes). */
+        private var ongoingServiceOwnerRef: WeakReference<IsometrikFlutterCallPlugin>? = null
+        private var toneOwnerRef: WeakReference<IsometrikFlutterCallPlugin>? = null
+
+        private var hangupRunnable: Runnable? = null
+        private var incomingRingtone: Ringtone? = null
+        private var incomingVibrator: Vibrator? = null
+        private var incomingCallerName: String? = null
+        private var incomingHasVideo: Boolean = false
+        private var incomingMetadata: Map<String, Any?> = emptyMap()
+        private var configuredIncomingRingtoneUri: String? = null
+
+        /** Call events no engine could take yet; the next UI engine gets them. */
+        private val pendingCallEvents: MutableList<Map<String, Any?>> = mutableListOf()
+
+        /** Accept intents already acted on (an Activity can be re-created with the same intent). */
+        private val handledAcceptKeys = mutableSetOf<String>()
+
+        // endregion
+
+        private fun livePlugins(): List<IsometrikFlutterCallPlugin> {
+            plugins.removeAll { it.get() == null }
+            return plugins.mapNotNull { it.get() }
+        }
+
+        private fun pickPlugin(uiOnly: Boolean): IsometrikFlutterCallPlugin? {
+            val live = livePlugins()
+            val index = IsometrikEngineRouter.pick(
+                live.map { IsometrikEngineRouter.Engine(it.activity != null, it.eventSink != null) },
+                uiOnly,
+            )
+            return if (index >= 0) live[index] else null
+        }
+
+        /**
+         * A call event the user (notification buttons) or a timer caused, not a Dart
+         * call: goes to the UI engine, else to an engine whose Dart side listens (the
+         * FCM background isolate), else waits for the next UI engine.
+         * [uiOnly]: answering opens the call screen, so only the UI engine takes it.
+         *
+         * @return the engine that got it, or null when it is held.
+         */
+        private fun routeCallEvent(
+            type: String,
+            payload: Map<String, Any?>,
+            uiOnly: Boolean = false,
+        ): IsometrikFlutterCallPlugin? {
+            val event = mapOf("type" to type, "payload" to payload)
+            val target = pickPlugin(uiOnly)
+            if (target != null) {
+                target.emitEvent(event)
+            } else {
+                if (pendingCallEvents.size >= maxPendingEvents) pendingCallEvents.removeAt(0)
+                pendingCallEvents.add(event)
+            }
+            return target
+        }
+
+        /** Tells listening engines other than [except] that [callId] stopped ringing. */
+        private fun notifyRingClosed(callId: String, outcome: String, except: IsometrikFlutterCallPlugin?) {
+            for (plugin in livePlugins()) {
+                if (plugin === except || plugin.eventSink == null) continue
+                plugin.emitEvent(
+                    mapOf(
+                        "type" to "incomingCallClosed",
+                        "payload" to mapOf("callId" to callId, "outcome" to outcome),
+                    )
+                )
+            }
+        }
+
+        /**
+         * Lets an engine's Dart side take over the ringing call another engine
+         * reported (the FCM background isolate rang it; the app's UI isolate must
+         * know, so the caller hanging up or Decline update it too). Same shape as
+         * the iOS PushKit event, with the native UI already shown.
+         */
+        private fun adoptionEvent(callId: String): Map<String, Any?> = mapOf(
+            "type" to "incomingVoipPush",
+            "payload" to mapOf(
+                "payload" to incomingMetadata + mapOf("meetingId" to callId, "callId" to callId),
+                "callId" to callId,
+                "callerName" to incomingCallerName,
+                "hasVideo" to incomingHasVideo,
+                "nativeCallKitReported" to true,
+            ),
+        )
+
+        private fun cancelScheduledHangup() {
+            val runnable = hangupRunnable ?: return
+            mainHandler.removeCallbacks(runnable)
+            hangupRunnable = null
+        }
+
+        private fun stopIncomingRingtone() {
+            stopIncomingVibration()
+            try {
+                incomingRingtone?.stop()
+            } catch (_: Throwable) {
+                // Ignore stop errors from device-specific ringtone implementations.
+            } finally {
+                incomingRingtone = null
+            }
+        }
+
+        private fun stopIncomingVibration() {
+            try {
+                incomingVibrator?.cancel()
+            } catch (_: Throwable) {
+                // Ignore device-specific vibrator errors.
+            } finally {
+                incomingVibrator = null
+            }
+        }
+
+        private fun cancelIncomingCallNotification(context: Context) {
+            try {
+                NotificationManagerCompat.from(context).cancel(incomingNotificationId)
+            } catch (_: Throwable) {
+            }
+        }
+
+        /** Silences [callId] (or whatever rings) and forgets it as ringing. No events. */
+        private fun clearRinging(context: Context?, callId: String?) {
+            cancelScheduledHangup()
+            stopIncomingRingtone()
+            context?.let { cancelIncomingCallNotification(it) }
+            if (callId == null || callId == ringingCallId) {
+                ringingCallId = null
+                ringReporterRef = null
+            }
+        }
+
+        private fun setCommunicationMode(context: Context) {
+            // Route mic/speaker for VoIP when waking from notification / lock (LiveKit/WebRTC
+            // expect communication mode; ringtone may have left another mode active).
+            try {
+                val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                am?.mode = AudioManager.MODE_IN_COMMUNICATION
+            } catch (t: Throwable) {
+                Log.w(logTag, "Could not set MODE_IN_COMMUNICATION", t)
+            }
+        }
+
+        /**
+         * Answer: silence the call and hand it to the UI engine, now or as soon as
+         * the app has one. [callId] comes from the notification intent, so this also
+         * works when the process was restarted and lost the ringing state.
+         */
+        private fun answerIncoming(
+            context: Context,
+            callId: String?,
+            callerName: String?,
+            hasVideo: Boolean?,
+        ) {
+            val id = callId?.takeIf { it.isNotBlank() } ?: ringingCallId ?: activeCallId ?: return
+            val known = id == ringingCallId || id == activeCallId
+            val payload = mapOf(
+                "callId" to id,
+                "meetingId" to id,
+                "metadata" to if (known) incomingMetadata else emptyMap<String, Any?>(),
+                "callerName" to (callerName ?: incomingCallerName.takeIf { known }),
+                "hasVideo" to (hasVideo ?: (known && incomingHasVideo)),
+            )
+            clearRinging(context, id)
+            activeCallId = id
+            outgoingCallId = null
+            setCommunicationMode(context)
+            val receiver = routeCallEvent("callAnswered", payload, uiOnly = true)
+            notifyRingClosed(id, "answered", except = receiver)
+        }
+
+        private fun declineIncoming(context: Context, callId: String?) {
+            val id = callId?.takeIf { it.isNotBlank() } ?: ringingCallId ?: activeCallId
+            clearRinging(context, id)
+            if (id == null) return
+            val receiver = routeCallEvent(
+                "callEnded",
+                mapOf("callId" to id, "meetingId" to id, "reason" to "local"),
+            )
+            notifyRingClosed(id, "declined", except = receiver)
+            if (activeCallId == id) {
+                activeCallId = null
+                outgoingCallId = null
+            }
+        }
+
+        /** Notification buttons (broadcast) and the ongoing call's Hang up. Works with no engine attached. */
+        internal fun dispatchIncomingAction(context: Context, intent: Intent?) {
+            val action = intent?.action
+            val decision = intent?.getStringExtra(extraDecision)
+            Log.d(logTag, "Incoming action raw: action=$action decision=$decision")
+            try {
+                when {
+                    action == IsometrikOngoingCallService.ACTION_HANG_UP -> {
+                        val owner = ongoingServiceOwnerRef?.get() ?: pickPlugin(uiOnly = false)
+                        if (owner == null) {
+                            // No engine left to end the call: at least drop the ongoing notification.
+                            IsometrikOngoingCallService.stop(context)
+                            return
+                        }
+                        owner.sendEvent(
+                            "ongoingCallHangUp",
+                            mapOf("callId" to intent.getStringExtra(IsometrikOngoingCallService.EXTRA_CALL_ID)),
+                        )
+                    }
+
+                    decision == decisionAccept || action == actionAccept -> {
+                        // Broadcast Accept from a notification posted by an older version.
+                        answerIncoming(
+                            context,
+                            intent.getStringExtra(extraCallId),
+                            intent.getStringExtra(extraCallerName),
+                            null,
+                        )
+                        launchApp(context)
+                    }
+
+                    decision == decisionReject || action == actionReject ->
+                        declineIncoming(context, intent.getStringExtra(extraCallId))
+                }
+            } catch (t: Throwable) {
+                Log.e(logTag, "Failed to handle incoming notification action", t)
+            }
+        }
+
+        private fun launchApp(context: Context) {
+            val launchIntent = context.packageManager.getLaunchIntentForPackage(context.packageName) ?: return
+            launchIntent.addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP
+            )
+            try {
+                context.startActivity(launchIntent)
+            } catch (t: Throwable) {
+                Log.w(logTag, "Could not open the app", t)
+            }
         }
     }
 
@@ -109,7 +355,8 @@ class IsometrikFlutterCallPlugin :
             EventChannel(flutterPluginBinding.binaryMessenger, "isometrik_flutter_call/events")
         channel.setMethodCallHandler(this)
         eventChannel.setStreamHandler(this)
-        activePluginRef = WeakReference(this)
+        plugins.removeAll { it.get() == null || it.get() === this }
+        plugins.add(WeakReference(this))
         registerAudioRouteObservers()
     }
 
@@ -132,6 +379,7 @@ class IsometrikFlutterCallPlugin :
             "startCallTone" -> {
                 val tone = call.argument<String>("tone").orEmpty()
                 if (IsometrikCallTonePlayer.play(tone)) {
+                    toneOwnerRef = WeakReference(this)
                     result.success(null)
                 } else {
                     result.error("invalid_args", "unknown tone '$tone'", null)
@@ -140,11 +388,13 @@ class IsometrikFlutterCallPlugin :
             "stopCallTone" -> {
                 // `restoreAudioMode` is iOS-only: tones never change the Android audio mode.
                 IsometrikCallTonePlayer.stop()
+                toneOwnerRef = null
                 result.success(null)
             }
             "startOngoingCallService" -> {
                 val context = applicationContext
                 if (context != null) {
+                    ongoingServiceOwnerRef = WeakReference(this)
                     IsometrikOngoingCallService.start(
                         context,
                         title = call.argument<String>("title").orEmpty(),
@@ -157,6 +407,7 @@ class IsometrikFlutterCallPlugin :
             }
             "stopOngoingCallService" -> {
                 applicationContext?.let { IsometrikOngoingCallService.stop(it) }
+                ongoingServiceOwnerRef = null
                 result.success(null)
             }
             "setMute" -> handleSetMute(call, result)
@@ -232,24 +483,43 @@ class IsometrikFlutterCallPlugin :
             return
         }
         val hasVideo = call.argument<Boolean>("hasVideo") ?: false
-        val metadata = normalizeMetadata(call.argument<Any?>("metadata"))
+        val rawMetadata = normalizeMetadata(call.argument<Any?>("metadata"))
+        // Dart's FCM path passes the no-answer time here, so a later report of the
+        // same call (MQTT, another engine) cannot restart the timer.
+        val ringSeconds = (rawMetadata[ringSecondsKey] as? Number)?.toDouble()
+            ?.takeIf { it > 0 } ?: fallbackRingSeconds
+        val metadata = rawMetadata - ringSecondsKey
         val incomingDisplayName = resolveIncomingDisplayName(callerName, metadata)
+        val reported = mapOf(
+            "callId" to callId,
+            "callerName" to incomingDisplayName,
+            "hasVideo" to hasVideo,
+            "metadata" to metadata
+        )
+        if (ringingCallId == callId) {
+            // Already ringing (FCM and MQTT both reported it, or another engine did):
+            // never restart the ringtone or re-post the notification.
+            if (ringReporterRef?.get() == null) ringReporterRef = WeakReference(this)
+            sendEvent("incomingCallReported", reported)
+            result.success(null)
+            return
+        }
         activeCallId = callId
         outgoingCallId = null
+        ringingCallId = callId
+        ringReporterRef = WeakReference(this)
         incomingCallerName = incomingDisplayName
         incomingHasVideo = hasVideo
-        incomingMetadata = metadata
+        incomingMetadata = metadata + mapOf("meetingId" to callId)
         startIncomingRingtone()
         showIncomingCallNotificationOrRequestPermission()
-        sendEvent(
-            "incomingCallReported",
-            mapOf(
-                "callId" to callId,
-                "callerName" to incomingDisplayName,
-                "hasVideo" to hasVideo,
-                "metadata" to metadata
-            )
-        )
+        // Safety net unless given: Dart normally replaces it with the configured time.
+        scheduleHangup(ringSeconds)
+        sendEvent("incomingCallReported", reported)
+        // The app's UI engine (if another engine rang the call) takes it over in Dart.
+        for (plugin in livePlugins()) {
+            if (plugin !== this && plugin.activity != null) plugin.emitEvent(adoptionEvent(callId))
+        }
         result.success(null)
     }
 
@@ -264,8 +534,7 @@ class IsometrikFlutterCallPlugin :
         val metadata = normalizeMetadata(call.argument<Any?>("metadata"))
         activeCallId = callId
         outgoingCallId = callId
-        stopIncomingRingtone()
-        cancelIncomingCallNotification()
+        clearRinging(applicationContext, null)
         sendEvent(
             "outgoingCallStarted",
             mapOf(
@@ -297,14 +566,15 @@ class IsometrikFlutterCallPlugin :
             result.success(null)
             return
         }
-        cancelScheduledHangup()
-        stopIncomingRingtone()
-        cancelIncomingCallNotification()
+        val wasRinging = current != null && current == ringingCallId
+        clearRinging(applicationContext, current)
         if (current != null) {
             sendEvent(
                 "callEnded",
                 mapOf("callId" to current, "meetingId" to current, "reason" to reason)
             )
+            // Other engines that know the ringing call (UI / FCM isolate) update too.
+            if (wasRinging) notifyRingClosed(current, reason, except = this)
         }
         activeCallId = null
         outgoingCallId = null
@@ -476,29 +746,27 @@ class IsometrikFlutterCallPlugin :
 
     private fun scheduleHangup(seconds: Double) {
         cancelScheduledHangup()
+        val context = applicationContext
         val runnable = Runnable {
-            stopIncomingRingtone()
-            cancelIncomingCallNotification()
-            sendEvent("scheduledHangupFired", emptyMap<String, Any>())
+            hangupRunnable = null
             val callId = activeCallId
+            val wasRinging = callId != null && callId == ringingCallId
+            clearRinging(context, callId)
+            // Routed, not sent to this engine: the engine that rang the call (e.g. the
+            // FCM background one) may be gone, and the UI engine should know first.
+            routeCallEvent("scheduledHangupFired", emptyMap())
             if (callId != null) {
-                sendEvent(
+                val receiver = routeCallEvent(
                     "callEnded",
                     mapOf("callId" to callId, "meetingId" to callId, "reason" to "unanswered")
                 )
+                if (wasRinging) notifyRingClosed(callId, "unanswered", except = receiver)
             }
             activeCallId = null
             outgoingCallId = null
-            hangupRunnable = null
         }
         hangupRunnable = runnable
         mainHandler.postDelayed(runnable, (seconds * 1000).toLong())
-    }
-
-    private fun cancelScheduledHangup() {
-        val runnable = hangupRunnable ?: return
-        mainHandler.removeCallbacks(runnable)
-        hangupRunnable = null
     }
 
     private fun resolveIncomingRingtoneUri(): Uri? {
@@ -554,17 +822,6 @@ class IsometrikFlutterCallPlugin :
         }
     }
 
-    private fun stopIncomingRingtone() {
-        stopIncomingVibration()
-        try {
-            incomingRingtone?.stop()
-        } catch (_: Throwable) {
-            // Ignore stop errors from device-specific ringtone implementations.
-        } finally {
-            incomingRingtone = null
-        }
-    }
-
     // Repeating ring-style vibration (1s on / 1s off) until answered or ended.
     // Skipped in silent mode, like the system dialer; the "ringtone" usage lets
     // the OS apply the user's "vibrate for calls" setting.
@@ -597,16 +854,6 @@ class IsometrikFlutterCallPlugin :
             incomingVibrator = vibrator
         } catch (t: Throwable) {
             Log.w(logTag, "startIncomingVibration failed", t)
-            incomingVibrator = null
-        }
-    }
-
-    private fun stopIncomingVibration() {
-        try {
-            incomingVibrator?.cancel()
-        } catch (_: Throwable) {
-            // Ignore device-specific vibrator errors.
-        } finally {
             incomingVibrator = null
         }
     }
@@ -647,26 +894,18 @@ class IsometrikFlutterCallPlugin :
         ensureIncomingChannel(context)
         val launchActivityPendingIntent = createLaunchActivityPendingIntent(context)
 
-        val acceptIntent =
-            Intent(context, IsometrikIncomingActionReceiver::class.java)
-                .setAction(actionAccept)
-                .setData(Uri.parse("isometrik://incoming/$callId/accept"))
-                .putExtra(extraDecision, decisionAccept)
-                .putExtra("callId", callId)
-        val acceptPendingIntent =
-            PendingIntent.getBroadcast(
-                context,
-                101 + (callId.hashCode().absoluteValue % 900),
-                acceptIntent,
-                PendingIntent.FLAG_CANCEL_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
+        // Accept opens the app's Activity directly. A broadcast that then starts the
+        // Activity (a "trampoline") is blocked on Android 12+, so the app would not
+        // open when it was in the background or killed.
+        val acceptPendingIntent = createAcceptPendingIntent(context, callId)
+            ?: launchActivityPendingIntent
 
         val rejectIntent =
             Intent(context, IsometrikIncomingActionReceiver::class.java)
                 .setAction(actionReject)
                 .setData(Uri.parse("isometrik://incoming/$callId/reject"))
                 .putExtra(extraDecision, decisionReject)
-                .putExtra("callId", callId)
+                .putExtra(extraCallId, callId)
         val rejectPendingIntent =
             PendingIntent.getBroadcast(
                 context,
@@ -722,9 +961,25 @@ class IsometrikFlutterCallPlugin :
             Log.e(logTag, "Failed to post incoming notification", e)
         }
 
-        // Keep payload reference available for Accept event parity.
-        incomingMetadata = incomingMetadata + mapOf(
-            "meetingId" to callId
+    }
+
+    private fun createAcceptPendingIntent(context: Context, callId: String): PendingIntent? {
+        val intent = context.packageManager.getLaunchIntentForPackage(context.packageName) ?: return null
+        intent.action = actionAccept
+        intent.addFlags(
+            Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP
+        )
+        intent.putExtra(extraCallId, callId)
+        intent.putExtra(extraCallerName, incomingCallerName)
+        intent.putExtra(extraHasVideo, incomingHasVideo)
+        intent.putExtra(extraPostedAt, System.currentTimeMillis())
+        return PendingIntent.getActivity(
+            context,
+            101 + (callId.hashCode().absoluteValue % 900),
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
     }
 
@@ -744,8 +999,7 @@ class IsometrikFlutterCallPlugin :
     }
 
     private fun cancelIncomingCallNotification() {
-        val context = applicationContext ?: return
-        NotificationManagerCompat.from(context).cancel(incomingNotificationId)
+        applicationContext?.let { cancelIncomingCallNotification(it) }
     }
 
     private fun ensureIncomingChannel(context: Context) {
@@ -785,80 +1039,12 @@ class IsometrikFlutterCallPlugin :
         manager.createNotificationChannel(channel)
     }
 
-    private fun handleIncomingActionIntent(intent: Intent?) {
-        val context = applicationContext ?: return
-        val action = intent?.action
-        val decision = intent?.getStringExtra(extraDecision)
-        Log.d(logTag, "Incoming action raw: action=$action decision=$decision")
-        try {
-            when {
-                action == IsometrikOngoingCallService.ACTION_HANG_UP -> {
-                    Log.d(logTag, "Ongoing call action: HANG UP")
-                    sendEvent(
-                        "ongoingCallHangUp",
-                        mapOf("callId" to intent.getStringExtra(IsometrikOngoingCallService.EXTRA_CALL_ID))
-                    )
-                }
-
-                decision == decisionAccept || action == actionAccept -> {
-                    Log.d(logTag, "Incoming action: ACCEPT")
-                    cancelScheduledHangup()
-                    stopIncomingRingtone()
-                    cancelIncomingCallNotification()
-                    // Route mic/speaker for VoIP when waking from notification / lock (LiveKit/WebRTC
-                    // expect communication mode; ringtone may have left another mode active).
-                    try {
-                        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-                        am?.mode = AudioManager.MODE_IN_COMMUNICATION
-                    } catch (t: Throwable) {
-                        Log.w(logTag, "Could not set MODE_IN_COMMUNICATION", t)
-                    }
-                    val callId = activeCallId
-                    if (callId != null) {
-                        sendEvent(
-                            "callAnswered",
-                            mapOf(
-                                "callId" to callId,
-                                "meetingId" to callId,
-                                "metadata" to incomingMetadata
-                            )
-                        )
-                    }
-                    val launchIntent =
-                        context.packageManager.getLaunchIntentForPackage(context.packageName)
-                    if (launchIntent != null) {
-                        launchIntent.addFlags(
-                            Intent.FLAG_ACTIVITY_NEW_TASK or
-                                Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                                Intent.FLAG_ACTIVITY_CLEAR_TOP
-                        )
-                        context.startActivity(launchIntent)
-                    }
-                }
-
-                decision == decisionReject || action == actionReject -> {
-                    Log.d(logTag, "Incoming action: REJECT")
-                    cancelScheduledHangup()
-                    stopIncomingRingtone()
-                    cancelIncomingCallNotification()
-                    val callId = activeCallId
-                    if (callId != null) {
-                        sendEvent(
-                            "callEnded",
-                            mapOf("callId" to callId, "meetingId" to callId, "reason" to "local")
-                        )
-                    }
-                    activeCallId = null
-                    outgoingCallId = null
-                }
-            }
-        } catch (t: Throwable) {
-            Log.e(logTag, "Failed to handle incoming notification action", t)
-        }
+    private fun sendEvent(type: String, payload: Map<String, Any?>) {
+        emitEvent(mapOf("type" to type, "payload" to payload))
     }
 
-    private fun sendEvent(type: String, payload: Map<String, Any?>) {
-        val event = mapOf("type" to type, "payload" to payload)
+    /** To this engine's Dart side; held until it listens. */
+    private fun emitEvent(event: Map<String, Any?>) {
         val sink = eventSink
         if (sink == null) {
             queueEvent(event)
@@ -983,14 +1169,28 @@ class IsometrikFlutterCallPlugin :
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
-        cancelScheduledHangup()
-        stopIncomingRingtone()
-        cancelIncomingCallNotification()
-        IsometrikCallTonePlayer.stop()
-        // The engine runs the call; without it the ongoing notification would lie.
-        applicationContext?.let { IsometrikOngoingCallService.stop(it) }
+        plugins.removeAll { it.get() == null || it.get() === this }
+        // Only what this engine owns stops: a background engine (FCM, WorkManager)
+        // going away must not end the call the app's UI engine runs.
+        if (toneOwnerRef?.get() === this) {
+            IsometrikCallTonePlayer.stop()
+            toneOwnerRef = null
+        }
+        if (ongoingServiceOwnerRef?.get() === this) {
+            // The engine runs the call; without it the ongoing notification would lie.
+            applicationContext?.let { IsometrikOngoingCallService.stop(it) }
+            ongoingServiceOwnerRef = null
+        }
+        if (ringReporterRef?.get() === this) ringReporterRef = null
+        // A ringing call keeps ringing (its no-answer timer still ends it); Accept
+        // opens the app and Decline is held for the next engine. An outgoing call
+        // has nobody left to run it.
+        if (livePlugins().isEmpty() && outgoingCallId != null && outgoingCallId == activeCallId) {
+            cancelScheduledHangup()
+            activeCallId = null
+            outgoingCallId = null
+        }
         unregisterAudioRouteObservers()
-        activePluginRef = null
         channel.setMethodCallHandler(null)
         eventChannel.setStreamHandler(null)
         applicationContext = null
@@ -1016,30 +1216,76 @@ class IsometrikFlutterCallPlugin :
     }
 
     override fun onAttachedToActivity(binding: ActivityPluginBinding) {
+        bindActivity(binding)
+        // This engine shows the app now. It takes the call events held while no UI
+        // engine ran (Accept from a killed app, Decline while in the background) ...
+        val held = pendingCallEvents.toList()
+        pendingCallEvents.clear()
+        held.forEach { emitEvent(it) }
+        // ... a call another engine is ringing (FCM background isolate) ...
+        val ringing = ringingCallId
+        if (ringing != null && ringReporterRef?.get() !== this) emitEvent(adoptionEvent(ringing))
+        // ... and the Accept that opened it.
+        handleAcceptIntent(binding.activity.intent)
+    }
+
+    private fun bindActivity(binding: ActivityPluginBinding) {
         activity = binding.activity
         activityBinding = binding
         binding.addRequestPermissionsResultListener(this)
+        binding.addOnNewIntentListener(this)
+    }
+
+    private fun unbindActivity() {
+        activityBinding?.removeRequestPermissionsResultListener(this)
+        activityBinding?.removeOnNewIntentListener(this)
+        activityBinding = null
+        activity = null
     }
 
     // The ringtone and the no-answer timer belong to the call, not the Activity:
     // rotating the screen or leaving the app must not silence an incoming call.
     override fun onDetachedFromActivityForConfigChanges() {
-        activityBinding?.removeRequestPermissionsResultListener(this)
-        activityBinding = null
-        activity = null
+        unbindActivity()
     }
 
     override fun onReattachedToActivityForConfigChanges(binding: ActivityPluginBinding) {
-        onAttachedToActivity(binding)
+        bindActivity(binding)
+    }
+
+    /** Accept tapped while the app's Activity already exists. */
+    override fun onNewIntent(intent: Intent): Boolean = handleAcceptIntent(intent)
+
+    /** Accept on the incoming notification opened the Activity with this intent. */
+    private fun handleAcceptIntent(intent: Intent?): Boolean {
+        if (intent?.action != actionAccept) return false
+        val context = applicationContext ?: activity ?: return false
+        val callId = intent.getStringExtra(extraCallId)
+        val postedAt = intent.getLongExtra(extraPostedAt, 0L)
+        val key = "$callId@$postedAt"
+        val fresh = IsometrikEngineRouter.isFreshAccept(
+            postedAtMillis = postedAt,
+            nowMillis = System.currentTimeMillis(),
+            launchedFromHistory = intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0,
+            alreadyHandled = key in handledAcceptKeys,
+            maxAgeMillis = maxAcceptAgeMillis,
+        )
+        if (!fresh) return false
+        handledAcceptKeys.add(key)
+        answerIncoming(
+            context,
+            callId,
+            intent.getStringExtra(extraCallerName),
+            if (intent.hasExtra(extraHasVideo)) intent.getBooleanExtra(extraHasVideo, false) else null,
+        )
+        return true
     }
 
     override fun onDetachedFromActivity() {
         // The permission dialog's answer can no longer arrive; don't leave Dart waiting.
         pendingPermissionResult?.error("no_activity", "Activity detached during permission request", null)
         pendingPermissionResult = null
-        activityBinding?.removeRequestPermissionsResultListener(this)
-        activityBinding = null
-        activity = null
+        unbindActivity()
     }
 
     override fun onRequestPermissionsResult(

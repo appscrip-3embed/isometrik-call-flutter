@@ -34,9 +34,32 @@ aware of:
 * Android: the plugin now declares `INTERNET` and `ACCESS_NETWORK_STATE`.
   If the host declares `BLUETOOTH_CONNECT`, the SDK asks for it together with
   the microphone.
+* Android: **Answer** on the incoming-call notification now opens the app's
+  launcher Activity directly (`PendingIntent.getActivity`); Android 12+
+  blocked the old broadcast-then-launch route. Nothing to change in the app.
+* iOS: the plugin's sources moved from `ios/Classes/` to
+  `ios/isometrik_flutter_call/Sources/isometrik_flutter_call/` (the Swift
+  Package Manager layout). CocoaPods apps: run `pod install` once.
 
 ### Calls
 
+* **Android: ringing when the app is closed** —
+  `IsometrikCallSdk.handleIncomingCallPush(data)` rings for a high-priority
+  FCM data message, in the background isolate of a killed app too: incoming
+  notification with Answer / Decline, no-answer timeout, the caller's
+  cancel push (`action: meetingEndedDueToNoUserPublishing`) stops it, and
+  Decline / timeout reject on the server. The app owns Firebase; the SDK has
+  no Firebase dependency (INTEGRATION §6.2). `meetingFromPushData` decodes
+  the message.
+* **Android: several Flutter engines** — the ringing call belongs to the
+  process, not to one engine: a call rung by the FCM isolate is answered,
+  declined and timed out from the app's UI (and the reverse), rings once
+  when MQTT and FCM both deliver it, and survives the background engine
+  going away. New native event `incomingCallClosed` (another engine ended the
+  ringing call; the SDK handles it).
+* **Swift Package Manager** — the iOS plugin builds with SwiftPM as well as
+  CocoaPods (`Package.swift`, depends on flutter_webrtc's `WebRTC`). Turn it
+  on per app with `flutter: config: enable-swift-package-manager: true`.
 * **Video upgrade modes** — `IsometrikCallConfiguration.videoUpgradeMode`:
   `requestApproval` (WhatsApp: the other person accepts; 30 s timeout,
   cancellable, both asking at once switches straight away), `direct`

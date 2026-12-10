@@ -33,9 +33,11 @@ See **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** for layer diagram and exten
   elsewhere (`IsometrikCallSdk.callLog`); iOS calls also appear in Recents.
 - **iOS CallKit + PushKit**: incoming / outgoing, call waiting, mute, speaker,
   no-answer hang-up, audio routes (AirPods, car, …), screen share.
-- **Android**: incoming call notification with full-screen intent, ongoing
-  call notification with Hang up (keeps the mic alive in the background),
-  audio routes, screen share.
+- **Android**: incoming call notification with full-screen intent, ringing
+  when the app is closed from your FCM data push (`handleIncomingCallPush`),
+  ongoing call notification with Hang up (keeps the mic alive in the
+  background), audio routes, screen share.
+- **iOS Swift Package Manager** and CocoaPods.
 - **REST + MQTT** — same endpoints, headers and topics as the Swift SDK.
 - **Logging** through `IsometrikLog`, with tokens and secrets redacted.
 
@@ -139,6 +141,10 @@ permissions. Add `android.permission.BLUETOOTH_CONNECT` to your app for
 Bluetooth headsets on Android 12+: the SDK then asks for it together with the
 microphone on call start (a denial never blocks the call). The SDK also asks
 for `RECORD_AUDIO` / `CAMERA` on call start.
+
+Incoming calls reach a closed app only through an FCM data message that your
+app passes to `IsometrikCallSdk.handleIncomingCallPush`; the Firebase setup is
+your app's (INTEGRATION §6.2).
 
 ## Security
 

@@ -63,7 +63,13 @@ See **[INTEGRATION.md](../INTEGRATION.md)** for field-by-field setup.
   the other. Server-side ends (MQTT) target the meeting they name, and ending
   the call on hold drops the call-waiting snapshot.
 
-## iOS native (`ios/Classes/`)
+## iOS native (`ios/isometrik_flutter_call/Sources/isometrik_flutter_call/`)
+
+The Swift Package Manager layout: `ios/isometrik_flutter_call/Package.swift`
+for SwiftPM apps, `ios/isometrik_flutter_call.podspec` (same sources) for
+CocoaPods apps. Both depend on flutter_webrtc's `WebRTC`. The ringtone and
+privacy manifest are resources of the target (`Bundle.module` under SwiftPM,
+a resource bundle under CocoaPods).
 
 Implements CallKit + PushKit parity with `ISMCallManager`:
 
@@ -90,6 +96,29 @@ Implements CallKit + PushKit parity with `ISMCallManager`:
   (never changes the audio mode, which flutter_webrtc's AudioSwitch owns).
 - `IsometrikNativeStrings` — localized notification text from
   `IsometrikCallConfiguration.nativeStrings`.
+
+**Several engines, one call.** An app process can run more than one Flutter
+engine: the UI engine (with an Activity) and background ones, such as
+firebase_messaging's isolate that rings for an FCM push
+(`IsometrikCallSdk.handleIncomingCallPush`). The ringing call, ringtone,
+no-answer timer and ongoing-call service are process-wide (the plugin's
+companion object); each engine's plugin instance is a channel to its Dart
+side.
+
+- Events the user or a timer causes (Answer, Decline, no answer) go to the
+  UI engine, else to a listening engine, else wait for the next UI engine
+  (`IsometrikEngineRouter.pick`, unit-tested). Answer only goes to a UI
+  engine.
+- When one engine ends the ringing call, the others get `incomingCallClosed`.
+- A call another engine rang is handed to the UI engine as an
+  `incomingVoipPush` event with `nativeCallKitReported: true` (as iOS PushKit
+  does), so its Dart side knows the call without ringing it twice.
+- An engine that goes away stops only what it started (tone, ongoing-call
+  service); a ringing call keeps ringing for the others.
+- Answer is a `PendingIntent.getActivity` on the launcher Activity (Android
+  12+ forbids starting an Activity from a broadcast). The intent carries the
+  call id and the time it was posted; `IsometrikEngineRouter.isFreshAccept`
+  ignores a copy restored from Recents or re-delivered.
 
 ## Extension points
 

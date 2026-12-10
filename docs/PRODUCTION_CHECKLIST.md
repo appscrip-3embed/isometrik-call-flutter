@@ -66,17 +66,29 @@ SDKs change. Setup details live in [INTEGRATION.md](../INTEGRATION.md).
       call screen is in the foreground (Android 14 rule).
 - [ ] Release build tested on a real device (R8 is on; LiveKit / WebRTC use
       JNI).
+- [ ] **Incoming calls when the app is closed** (INTEGRATION §6.2): Firebase
+      in the app, FCM token registered with the server that sends call
+      pushes, `onBackgroundMessage` → `handleIncomingCallPush`, high-priority
+      **data** messages with a short TTL, and the cancel push when the caller
+      hangs up. Ask for the notification permission at sign-in.
 - [ ] Some manufacturers (Xiaomi, Oppo, Vivo, Huawei) kill background apps
       aggressively; tell users how to exempt the app from battery
       optimisation if calls drop in the background.
 
 ## 5. Known limitations
 
-- **Android incoming calls need the app running.** They arrive over MQTT, so
-  a backgrounded app whose process was killed, or a force-stopped app, does
-  not ring. WhatsApp-style ringing from a killed app needs high-priority FCM
-  data messages from the server, plus a handler that calls
-  `reportIncomingCallFromMeeting`. That is not part of this SDK yet.
+- **Android rings a closed app only with FCM.** Without the push of
+  INTEGRATION §6.2, calls arrive over MQTT only while the app runs. With it,
+  a force-stopped app (Settings → Force stop) still gets nothing until the
+  user opens it. The ringtone plays from the app's process: if Android
+  freezes the process mid-ring (cached-app freezer, Android 14+), the
+  no-answer timer waits until something wakes it (Answer, Decline, the cancel
+  push), and if a manufacturer kills it, the ringtone stops while the
+  notification stays. A foreground service for ringing would remove both; it
+  needs a `phoneCall` / `shortService` declaration and device testing.
+- Android, FCM without a session in the background isolate: the caller does
+  not see "Ringing", and a Decline reaches the server only when the app next
+  starts (the caller rings until their own timeout).
 - Android has no in-app incoming screen: the call rings as a notification
   (Answer / Decline; tapping the body answers). On the lock screen the
   full-screen intent opens the app.
@@ -92,8 +104,10 @@ Builds pass today, with these warnings:
 - Flutter will drop support for Gradle 8.14 (needs 9.1+), Android Gradle
   Plugin 8.11.1 (needs 9.0.1+) and Kotlin 2.2.20 (needs 2.3.20+). Update
   `example/android` (and your app) before the next Flutter upgrade.
-- The plugin uses CocoaPods. Flutter warns that plugins without Swift Package
-  Manager support will become an error in a future version.
+- The plugin supports Swift Package Manager and CocoaPods. The example app
+  still builds with CocoaPods (`enable-swift-package-manager: false` in its
+  pubspec); with SwiftPM on, Flutter asks to migrate a customised `Podfile`
+  by hand, so test both before switching an app.
 
 ## 7. Manual test matrix (two real devices)
 
@@ -106,7 +120,8 @@ platform at least once.
 | 1:1 video | start video; audio → video in `requestApproval` (accept, decline, cancel, 30 s timeout) and `direct` |
 | Group | 3, 5 and 9+ people, portrait and landscape; one invitee declines (call goes on); add people to a 1:1 |
 | Background | lock the screen and switch apps mid-call: the other side still hears you; Android "Hang up" from the notification |
-| Incoming | app in foreground, background, killed (iOS); lock screen; answered on a second device of the same user |
+| Incoming | app in foreground, background, killed (iOS and Android with FCM); lock screen; answered on a second device of the same user |
+| Android FCM | app swiped away: rings, Answer opens the call, Decline stops the caller ringing; caller cancels → ringing stops; MQTT and FCM both deliver → rings once; no answer → stops at the configured time |
 | Call waiting | second call while on a call: decline it, accept it (first call ends), the first call ends while the second rings |
 | Audio routes | speaker, earpiece, wired, Bluetooth; switch mid-call |
 | Network | Wi-Fi ↔ mobile mid-call; airplane mode while ending a call (leave is retried) |

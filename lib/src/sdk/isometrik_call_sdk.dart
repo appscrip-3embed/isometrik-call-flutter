@@ -163,6 +163,7 @@ class IsometrikCallSdk {
     'incomingVoipPush',
     'callAnswered',
     'callEnded',
+    'incomingCallClosed',
     'providerReset',
   };
 
@@ -1373,22 +1374,8 @@ class IsometrikCallSdk {
     // Ignore self-originated incoming payloads (can happen when push/socket
     // fan-out includes local actor). Without this, caller side may show
     // CallKit "End & Accept" for its own outgoing call.
-    final localUserId = meetingRouterContext.currentUserId?.trim();
-    final meetingActor =
-        (meeting.createdBy ??
-                meeting.userId ??
-                meeting.initiatorIdentifier ??
-                meeting.senderId)
-            ?.trim();
-    if (localUserId != null &&
-        localUserId.isNotEmpty &&
-        meetingActor != null &&
-        meetingActor.isNotEmpty &&
-        meetingActor == localUserId) {
-      IsometrikLog.d(
-        _tag,
-        'ignoring self-originated incoming for mid=$mid actor=$meetingActor',
-      );
+    if (_isSelfOriginated(meeting)) {
+      IsometrikLog.d(_tag, 'ignoring self-originated incoming for mid=$mid');
       return;
     }
 
@@ -1479,7 +1466,12 @@ class IsometrikCallSdk {
         );
       }
       final cfg = session.configuration;
-      if (cfg != null) {
+      // Android: a call another engine already rang (FCM) has its no-answer
+      // timer running natively; restarting it would ring longer than set.
+      final nativeTimerRunning =
+          skipNativeCallKitReport &&
+          defaultTargetPlatform == TargetPlatform.android;
+      if (cfg != null && !nativeTimerRunning) {
         await _scheduleNativeHangupIfEnabled(
           cfg.callHangupTimeOnNoAnswerSeconds,
         );
@@ -1522,6 +1514,210 @@ class IsometrikCallSdk {
       );
       return null;
     }
+  }
+
+  /// Decodes an incoming-call push sent as an FCM **data** message.
+  ///
+  /// FCM data values are strings, so JSON values (`members`, `user`, or a
+  /// `payload` / `data` / `meeting` object wrapping the meeting) are decoded
+  /// first. The keys are the VoIP payload's: `meetingId` (or `callId`), a
+  /// caller name, `customType` / `audioOnly` / `hasVideo`, `members`,
+  /// `createdBy`. Returns `null` without a meeting id.
+  static IsometrikMeeting? meetingFromPushData(Map<String, dynamic> data) {
+    Object? decode(Object? v) {
+      if (v is! String) return v;
+      final t = v.trim();
+      if (!t.startsWith('{') && !t.startsWith('[')) return v;
+      try {
+        return jsonDecode(t);
+      } catch (_) {
+        return v;
+      }
+    }
+
+    final flat = <String, dynamic>{
+      for (final e in data.entries) e.key: decode(e.value),
+    };
+    for (final key in const <String>['payload', 'data', 'meeting']) {
+      final inner = flat[key];
+      if (inner is! Map) continue;
+      flat.remove(key);
+      flat.addAll(<String, dynamic>{
+        for (final e in inner.entries) '${e.key}': decode(e.value),
+      });
+    }
+    final mid =
+        (flat['meetingId'] ??
+                flat['callId'] ??
+                flat['call_id'] ??
+                flat['meeting_id'] ??
+                flat['roomId'])
+            ?.toString()
+            .trim();
+    if (mid == null || mid.isEmpty) return null;
+    return meetingFromVoipPayload(flat);
+  }
+
+  /// Android: rings for an incoming-call push (an FCM **data** message, high
+  /// priority), also when the app was in the background or killed.
+  ///
+  /// Your app owns Firebase (`google-services.json`, `firebase_messaging`,
+  /// sending the push); pass each message's `data` here, from
+  /// `FirebaseMessaging.onBackgroundMessage` and `FirebaseMessaging.onMessage`.
+  /// See INTEGRATION.md §6.2.
+  ///
+  /// - The call rings with the incoming-call notification (Answer / Decline,
+  ///   full-screen on the lock screen). Answer opens the app and continues
+  ///   like any incoming call: [enableAutoCallHandling]'s `onShowCallPage`
+  ///   gets the controller.
+  /// - A push whose `action` is `meetingEndedDueToNoUserPublishing` (the
+  ///   caller hung up) stops the ringing.
+  /// - In the background isolate, [initialize] and [updateUserSession] first
+  ///   if you can: the caller then sees "Ringing", and Decline reaches the
+  ///   server at once. Without them, Decline is sent when the app next starts.
+  /// - The returned future completes once the phone rings (and the caller
+  ///   was told), not when the call ends: firebase_messaging handles one
+  ///   background message at a time, and the caller's cancel push must not
+  ///   wait behind this one.
+  ///
+  /// Returns `false` when [data] is not a call, and on iOS (calls arrive
+  /// through PushKit there).
+  Future<bool> handleIncomingCallPush(Map<String, dynamic> data) async {
+    if (defaultTargetPlatform != TargetPlatform.android) return false;
+    final meeting = meetingFromPushData(data);
+    final mid = meeting?.meetingId?.trim();
+    if (meeting == null || mid == null || mid.isEmpty) return false;
+
+    if (meeting.meetingAction == IsometrikMeetingAction.meetingEnded) {
+      IsometrikLog.d(_tag, 'push — call $mid ended by the caller');
+      if (_autoMqttSub != null && _isRingingIncoming(mid)) {
+        // Same as the MQTT end: logs the missed call and stops ringing.
+        await _handleAutoMqttEvent(
+          IsometrikRoutedMeetingEnded(meeting: meeting),
+        );
+      } else {
+        _markTerminated(mid);
+        try {
+          await native.endCurrentCall(
+            callId: mid,
+            reason: IsometrikNativeEndReason.remoteEnded,
+          );
+        } catch (e) {
+          IsometrikLog.w(_tag, 'push — could not end $mid', e);
+        }
+      }
+      return true;
+    }
+
+    // Ended already (the end push or MQTT came first).
+    if (isMeetingTerminated(mid)) return true;
+    if (_autoNativeSub != null) {
+      // The app is running with auto handling: same path as MQTT, which
+      // dedupes when both deliver the call.
+      try {
+        await reportIncomingCallFromMeeting(meeting);
+      } catch (e) {
+        IsometrikLog.e(_tag, 'push — could not ring $mid', e);
+      }
+      return true;
+    }
+    await _ringFromBackgroundPush(meeting, mid);
+    return true;
+  }
+
+  /// FCM background isolate: no MQTT, maybe no session. Rings natively; the
+  /// app's UI isolate takes the call over whenever it runs (native
+  /// `incomingVoipPush`). Returns once it rings: firebase_messaging runs one
+  /// background message at a time, so waiting here would hold back the
+  /// caller's cancel push. Decline and no answer are still seen here
+  /// afterwards (the isolate lives as long as the process).
+  Future<void> _ringFromBackgroundPush(
+    IsometrikMeeting meeting,
+    String mid,
+  ) async {
+    if (_isSelfOriginated(meeting)) return;
+    if (!_pushRinging.add(mid)) return; // Same push delivered twice.
+    final deviceId = session.deviceId;
+    final canUseRest =
+        _meetings != null && session.hasSession && deviceId != null;
+    final ringSeconds = configuration?.callHangupTimeOnNoAnswerSeconds ?? 60;
+
+    StreamSubscription<IsometrikNativeCallEvent>? sub;
+    Timer? expiry;
+    void finish() {
+      expiry?.cancel();
+      unawaited(sub?.cancel());
+      _pushRinging.remove(mid);
+    }
+
+    sub = native.events.listen((IsometrikNativeCallEvent e) {
+      if (e.payload['callId']?.toString().trim() != mid) return;
+      switch (e.type) {
+        case 'callEnded':
+          finish();
+          final reason = e.payload['reason']?.toString();
+          // Declined, or rang out, while no UI isolate took the call: tell
+          // the server from here so the caller stops ringing.
+          if (canUseRest && (reason == 'local' || reason == 'unanswered')) {
+            unawaited(rejectCallOnce(mid));
+          }
+        case 'callAnswered' || 'incomingCallClosed':
+          finish();
+      }
+    });
+    // Native ends the call at the no-answer time; this only stops listening
+    // if that event never comes.
+    expiry = Timer(
+      Duration(milliseconds: (ringSeconds * 1000).round() + 15000),
+      finish,
+    );
+    try {
+      await native.reportIncomingCall(
+        callerName: _resolveIncomingCallerName(meeting: meeting),
+        callId: mid,
+        hasVideo: meeting.indicatesVideoCall,
+        // Native only needs display fields — never hand it the RTC token.
+        metadata: <String, dynamic>{
+          ...meeting.toJson()..remove('rtcToken'),
+          'isGroupCall': _isGroupCall(primary: meeting),
+          // Native starts the no-answer timer with it, only if the call was
+          // not ringing already (no restart when MQTT also delivered it).
+          'ringSeconds': ringSeconds,
+        },
+      );
+    } catch (e) {
+      IsometrikLog.e(_tag, 'push — could not ring $mid', e);
+      finish();
+      return;
+    }
+    if (canUseRest) {
+      // Awaited: the background handler (and the process) stays up for it.
+      final r = await meetings.publishMessage(
+        meetingId: mid,
+        deviceId: deviceId,
+        messageBody: IsometrikPublishMessage.callRinging.rawValue,
+      );
+      if (r case IsometrikFailure(:final error)) {
+        IsometrikLog.w(_tag, 'push — "ringing" not sent for $mid', error);
+      }
+    }
+  }
+
+  /// Calls rung by [handleIncomingCallPush] in this (background) isolate.
+  final Set<String> _pushRinging = <String>{};
+
+  /// The local user started [meeting] (push / socket fan-out can include the
+  /// caller's own devices).
+  bool _isSelfOriginated(IsometrikMeeting meeting) {
+    final localUserId = meetingRouterContext.currentUserId?.trim();
+    if (localUserId == null || localUserId.isEmpty) return false;
+    final actor =
+        (meeting.createdBy ??
+                meeting.userId ??
+                meeting.initiatorIdentifier ??
+                meeting.senderId)
+            ?.trim();
+    return actor == localUserId;
   }
 
   /// Mark outgoing as connected — mirrors `startTheCall()`.
@@ -2268,6 +2464,26 @@ class IsometrikCallSdk {
             reason: IsometrikNativeEndReason.failed,
             meetingId: meetingId,
           );
+      }
+    } else if (e.type == 'incomingCallClosed') {
+      // Android: another engine ended the call ringing here (the FCM isolate
+      // got the caller's hang-up, or declined it). Drop it here too.
+      final mid = e.payload['callId']?.toString().trim();
+      final outcome = e.payload['outcome']?.toString();
+      if (mid == null || mid.isEmpty || outcome == 'answered') return;
+      if (!_isRingingIncoming(mid)) return;
+      _logUnansweredIncoming(mid, switch (outcome) {
+        'declined' || 'local' => IsometrikCallEndReason.declined,
+        'answeredElsewhere' => IsometrikCallEndReason.answeredElsewhere,
+        'failed' => IsometrikCallEndReason.failed,
+        _ => IsometrikCallEndReason.missed,
+      });
+      _markTerminated(mid);
+      _clearInAppIncoming();
+      if (_hasCallWaitingSnapshot) {
+        _restoreCallWaitingSnapshot(mid);
+      } else {
+        _resetRuntimeCallState(meetingId: mid);
       }
     } else if (e.type == 'callEnded') {
       // CallKit ended — if the call was never accepted, reject via API.

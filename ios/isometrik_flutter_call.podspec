@@ -14,12 +14,13 @@ LiveKit-first call controls to Flutter applications.
   s.license          = { :file => '../LICENSE' }
   s.author           = { 'Isometrik' => 'support@isometrik.io' }
   s.source           = { :path => '.' }
-  s.source_files = 'Classes/**/*'
+  # Same sources as the Swift package (isometrik_flutter_call/Package.swift).
+  s.source_files = 'isometrik_flutter_call/Sources/isometrik_flutter_call/**/*.swift'
   # In-app incoming ringtone (iOS without CallKit, `usePushKit: false`) and the
   # privacy manifest (UserDefaults is a required-reason API).
   s.resource_bundles = {
-    'isometrik_flutter_call_sounds' => ['Assets/*.m4a'],
-    'isometrik_flutter_call_privacy' => ['Resources/PrivacyInfo.xcprivacy'],
+    'isometrik_flutter_call_sounds' => ['isometrik_flutter_call/Sources/isometrik_flutter_call/Resources/*.m4a'],
+    'isometrik_flutter_call_privacy' => ['isometrik_flutter_call/Sources/isometrik_flutter_call/PrivacyInfo.xcprivacy'],
   }
   s.dependency 'Flutter'
   # Same WebRTC-SDK as flutter_webrtc (CallKit notifies its RTCAudioSession).
