@@ -83,3 +83,8 @@ example/build/
 # Linux / Windows generated registrants
 **/linux/flutter/generated_plugin_registrant.*
 **/windows/flutter/generated_plugin_registrant.*
+
+# Local secrets (example/.env holds Isometrik credentials). Commit only *.env.example.
+.env
+*.env
+!*.env.example

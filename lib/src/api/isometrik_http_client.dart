@@ -1,7 +1,10 @@
+import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
+import '../utils/isometrik_log.dart';
 import 'isometrik_api_error.dart';
 import 'isometrik_endpoints.dart';
 
@@ -18,8 +21,11 @@ class IsometrikHttpClient {
     required this.authHeaders,
     http.Client? httpClient,
     this.debugLog,
-    this.debugLogFullSecrets = false,
-  }) : _client = httpClient ?? http.Client();
+    bool debugLogFullSecrets = false,
+    this.timeout = const Duration(seconds: 20),
+  }) : _client = httpClient ?? http.Client(),
+       // Never print secrets from a release build, whatever the host passed.
+       debugLogFullSecrets = debugLogFullSecrets && !kReleaseMode;
 
   final String baseUrl;
   final IsometrikHeaderProvider meetingHeaders;
@@ -28,7 +34,11 @@ class IsometrikHttpClient {
 
   /// When true with [debugLog], logs **full** header values and bodies (passwords, tokens).
   /// **Never enable in production** or in builds whose logs may be collected.
+  /// Ignored (forced `false`) in release builds.
   final bool debugLogFullSecrets;
+
+  /// Per-request timeout; a timed-out request returns [IsometrikNetworkError].
+  final Duration timeout;
   final http.Client _client;
 
   static const int _maxBodyLogChars = 4000;
@@ -37,11 +47,17 @@ class IsometrikHttpClient {
 
   void _log(String line) => debugLog?.call(line);
 
+  /// Sends [endpoint] and decodes a 2xx body with [decode].
+  ///
+  /// A request that times out may still reach the server. Pass
+  /// [onLateSuccess] for requests that create state (a meeting, an accept): it
+  /// runs if the timed-out request later succeeds, so the caller can undo it.
   Future<IsometrikResult<T>> sendJson<T>(
     IsometrikEndpoint endpoint, {
     Object? body,
     required T Function(Map<String, dynamic> json) decode,
     bool useMeetingHeaders = true,
+    void Function(T data)? onLateSuccess,
   }) async {
     final uri = endpoint.resolveUri(baseUrl);
     final headers = <String, String>{
@@ -63,41 +79,40 @@ class IsometrikHttpClient {
         '--> ${endpoint.method.name.toUpperCase()} $uri\n'
         'header names: ${headers.keys.join(", ")}\n'
         '${_describeHeadersForDebug(headers)}\n'
-        '${bodyStr == null ? "(no body)" : "body: ${_truncate(bodyStr)}"}',
+        '${bodyStr == null ? "(no body)" : "body: ${_truncate(IsometrikLog.redact(bodyStr))}"}',
       );
     }
 
     late http.Response response;
+    final Future<http.Response> request = _send(
+      endpoint.method,
+      uri,
+      headers,
+      bodyStr,
+    );
     try {
-      switch (endpoint.method) {
-        case IsometrikHttpMethod.get:
-          response = await _client.get(uri, headers: headers);
-          break;
-        case IsometrikHttpMethod.post:
-          response = await _client.post(
-            uri,
-            headers: headers,
-            body: body == null ? null : jsonEncode(body),
-          );
-          break;
-        case IsometrikHttpMethod.put:
-          response = await _client.put(
-            uri,
-            headers: headers,
-            body: body == null ? null : jsonEncode(body),
-          );
-          break;
-        case IsometrikHttpMethod.delete:
-          response = await _client.delete(uri, headers: headers);
-          break;
-        case IsometrikHttpMethod.patch:
-          response = await _client.patch(
-            uri,
-            headers: headers,
-            body: body == null ? null : jsonEncode(body),
-          );
-          break;
+      response = await request.timeout(timeout);
+    } on TimeoutException {
+      _log('<-- TIMEOUT after ${timeout.inSeconds}s');
+      if (onLateSuccess != null) {
+        unawaited(
+          request
+              .then<void>((late) {
+                if (late.statusCode < 200 || late.statusCode >= 300) return;
+                final raw = utf8.decode(late.bodyBytes);
+                _log('<-- LATE ${late.statusCode} after timeout');
+                onLateSuccess(
+                  decode(
+                    raw.trim().isEmpty
+                        ? <String, dynamic>{}
+                        : jsonDecode(raw) as Map<String, dynamic>,
+                  ),
+                );
+              }, onError: (Object _) {})
+              .catchError((Object _) {}),
+        );
       }
+      return const IsometrikFailure(IsometrikNetworkError('Request timed out'));
     } catch (e) {
       _log('<-- ERROR $e');
       return IsometrikFailure(IsometrikNetworkError(e.toString()));
@@ -112,32 +127,52 @@ class IsometrikHttpClient {
     } else {
       _log(
         '<-- ${response.statusCode} ${response.reasonPhrase ?? ""}\n'
-        '${_truncate(raw)}',
+        '${_truncate(IsometrikLog.redact(raw))}',
       );
     }
 
-    if (response.statusCode == 200) {
+    if (response.statusCode >= 200 && response.statusCode < 300) {
       try {
-        final map = jsonDecode(raw) as Map<String, dynamic>;
+        // 204 / empty 2xx bodies decode as an empty object.
+        final map = raw.trim().isEmpty
+            ? <String, dynamic>{}
+            : jsonDecode(raw) as Map<String, dynamic>;
         return IsometrikSuccess(decode(map));
       } catch (e) {
         return IsometrikFailure(IsometrikDecodingError(e));
       }
     }
 
-    // Prefer API body (`error`, `errorCode`) for any non-200 — e.g. 404 authenticate:
+    // Prefer API body (`error`, `errorCode`) for any non-2xx — e.g. 404 authenticate:
     // `{"error":"User not found.","errorCode":1}` (see swagger Error_404_authenticate_user).
     final IsometrikApiError? fromBody = _tryParseServerErrorBody(raw);
     if (fromBody != null) {
       return IsometrikFailure(fromBody);
     }
-    if (response.statusCode == 404) {
-      return const IsometrikFailure(IsometrikHttpError(404));
-    }
-    if (response.statusCode == 401 || response.statusCode == 406) {
-      return IsometrikFailure(IsometrikHttpError(response.statusCode));
-    }
     return IsometrikFailure(IsometrikHttpError(response.statusCode));
+  }
+
+  Future<http.Response> _send(
+    IsometrikHttpMethod method,
+    Uri uri,
+    Map<String, String> headers,
+    String? body,
+  ) {
+    return switch (method) {
+      IsometrikHttpMethod.get => _client.get(uri, headers: headers),
+      IsometrikHttpMethod.post => _client.post(
+        uri,
+        headers: headers,
+        body: body,
+      ),
+      IsometrikHttpMethod.put => _client.put(uri, headers: headers, body: body),
+      IsometrikHttpMethod.delete => _client.delete(uri, headers: headers),
+      IsometrikHttpMethod.patch => _client.patch(
+        uri,
+        headers: headers,
+        body: body,
+      ),
+    };
   }
 
   /// Swagger: `error` + optional `errorCode` on failed requests.

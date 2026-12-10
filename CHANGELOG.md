@@ -1,4 +1,195 @@
-## Unreleased
+## 1.0.0
+
+### Upgrading from 0.0.1
+
+Host apps written against 0.0.1 compile unchanged (checked by building the
+0.0.1 example app and running its tests against this version). Behaviour to be
+aware of:
+
+* **Router** — new event `IsometrikRoutedVideoUpgradeCancelled` (the other
+  person withdrew a video request). It is a subtype of
+  `IsometrikRoutedIgnored`, so existing exhaustive `switch` statements still
+  compile and treat it as ignored; to react to it, match it before
+  `IsometrikRoutedIgnored()`.
+* **Timer** — listeners added to `IsometrikCallController` still fire every
+  second while connected. New: `callDuration` (`ValueListenable<Duration>`)
+  for the timer text and `stateChanges` (no timer ticks) for heavy UIs; the
+  SDK's own widgets use these, so the video grid no longer rebuilds every
+  second. `connectedAt` and `formatDuration` are public.
+* `IsometrikCallConfiguration.toNativeMap()` no longer contains `appSecret`,
+  `userSecret`, `licenseKey`, `keysetId`, `accountId` or `projectId`; REST and
+  MQTT run in Dart, the native layer never needed them.
+* Platform interface: `endCurrentCall({callId, reason})`, and new
+  `startCallTone` / `stopCallTone` / `startOngoingCallService` /
+  `stopOngoingCallService`. Only custom `IsometrikFlutterCallPlatform`
+  implementations (or mocks that `implements` it) need to add them.
+* Group calls: one invitee declining no longer ends the caller's call; the
+  caller sees "<name> declined" instead. A 1:1 call that had people added, or
+  was joined from a list, counts as a group. 1:1 behaviour is unchanged.
+* `IsometrikCallPageConfig.showEncryptionLabel` now defaults to `false`
+  (the call is not end-to-end encrypted, so the label was misleading) and is
+  deprecated together with `encryptionLabelText` and `showMeetingIdDebug`.
+* `IsometrikCallConfiguration.videoCallOption` is deprecated: use
+  `videoUpgradeMode` (`false` still maps to `disabled`).
+* Android: the plugin now declares `INTERNET` and `ACCESS_NETWORK_STATE`.
+  If the host declares `BLUETOOTH_CONNECT`, the SDK asks for it together with
+  the microphone.
+* Android: **Answer** on the incoming-call notification now opens the app's
+  launcher Activity directly (`PendingIntent.getActivity`); Android 12+
+  blocked the old broadcast-then-launch route. Nothing to change in the app.
+* Android: `onShowIncomingCall` (until now iOS-only, for `usePushKit: false`)
+  is also called on Android; if you pass it, Android calls get the in-app
+  incoming screen. Hosts that pass it for iOS only should check that their
+  callback works on Android too.
+* The caller hears ringback as soon as the call is placed, not only once the
+  other phone reports "Ringing".
+* `IsometrikCallStrings.reconnecting` (new, has a default). New platform
+  interface methods `answerIncomingCall` / `setInAppIncomingUi` have default
+  implementations, so custom platform implementations keep compiling.
+* iOS: the plugin's sources moved from `ios/Classes/` to
+  `ios/isometrik_flutter_call/Sources/isometrik_flutter_call/` (the Swift
+  Package Manager layout). CocoaPods apps: run `pod install` once.
+
+### Calls
+
+* **Ringback from the first second** — the caller hears ringback as soon as
+  the call is placed (WhatsApp / Teams), also when the other phone is
+  offline or slow to report "Ringing". Video calls ring back on the
+  loudspeaker on Android too.
+* **Android incoming screen** — with `onShowIncomingCall`, a ringing call
+  shows `IsometrikIncomingCallPage` (WhatsApp style); Accept / Decline go
+  through native, so the notification, ringtone, timer and other engines
+  stay in step, and the notification stays silent while the app is in
+  front. `androidShowCallOverLockScreen` (off by default) shows the call
+  over the lock screen. Answering from the notification now also closes the
+  in-app incoming screen (it stayed under the call page).
+* **Connection health** — "Reconnecting…" while media reconnects after a
+  network change (`isReconnecting`); the call ends when the media room is
+  lost for good, and a 1:1 call ends when the other phone drops out and is
+  not back within 30 s (it used to stay open with nobody on the other end).
+* **Android: ringing when the app is closed** —
+  `IsometrikCallSdk.handleIncomingCallPush(data)` rings for a high-priority
+  FCM data message, in the background isolate of a killed app too: incoming
+  notification with Answer / Decline, no-answer timeout, the caller's
+  cancel push (`action: meetingEndedDueToNoUserPublishing`) stops it, and
+  Decline / timeout reject on the server. The app owns Firebase; the SDK has
+  no Firebase dependency (INTEGRATION §6.2). `meetingFromPushData` decodes
+  the message.
+* **Android: several Flutter engines** — the ringing call belongs to the
+  process, not to one engine: a call rung by the FCM isolate is answered,
+  declined and timed out from the app's UI (and the reverse), rings once
+  when MQTT and FCM both deliver it, and survives the background engine
+  going away. New native event `incomingCallClosed` (another engine ended the
+  ringing call; the SDK handles it).
+* **Swift Package Manager** — the iOS plugin builds with SwiftPM as well as
+  CocoaPods (`Package.swift`, depends on flutter_webrtc's `WebRTC`). Turn it
+  on per app with `flutter: config: enable-swift-package-manager: true`.
+* **Video upgrade modes** — `IsometrikCallConfiguration.videoUpgradeMode`:
+  `requestApproval` (WhatsApp: the other person accepts; 30 s timeout,
+  cancellable, both asking at once switches straight away), `direct`
+  (Teams / Meet: the camera just turns on) or `disabled`. Group calls always
+  switch directly. Controller: `toggleCamera()`, `canToggleCamera`,
+  `isVideoUpgradePending`, `cancelVideoUpgradeRequest()`.
+* **Call sounds** — ringback while the other phone rings, busy tone when
+  declined and a short tone when the other side hangs up, on iOS and Android
+  (`IsometrikCallSounds`, all on by default).
+* **Call log** — `IsometrikCallSdk.callLog` emits one `IsometrikCallLogEntry`
+  per finished call: direction, `completed` / `cancelled` / `declined` /
+  `noAnswer` / `missed` / `answeredElsewhere` / `failed`, start / connect /
+  end times, video, group, peer.
+* **iOS Recents** — CallKit calls appear in the Phone app's Recents with the
+  right outcome (missed, answered elsewhere, declined elsewhere)
+  (`includeCallsInRecents`, `callKitIconTemplateImageName`). Call events are
+  recorded in the PushKit diagnostics buffer as `call_event` rows.
+* **Android ongoing call** — microphone foreground service with a call-style
+  "Ongoing call" notification, a chronometer and a **Hang up** action, so the
+  other side keeps hearing you when the app is in the background
+  (`androidOngoingCallNotification`). The camera pauses in the background on
+  both platforms and resumes on return.
+* `IsometrikCallSdk.startGroupCall` and `joinCall` return a ready
+  `IsometrikCallController`, like `startCall`.
+* `IsometrikCallSdk.registerGroupCall(meetingId)` — for custom call UIs: mark
+  a call as a group once it grows (`IsometrikCallController` does this
+  itself).
+* Call waiting: ending one call never hangs up the other; the no-answer timer
+  only ends the call that is ringing.
+* A call answered on another device, or ended by the server, is no longer
+  rejected or left a second time when the native end event echoes back.
+
+### UI
+
+* **Theming** — `IsometrikCallTheme` (colours, fonts, text styles, radii,
+  spacing, control size, avatar palette, maximum text scale) and
+  `IsometrikCallStrings` (every user-visible string, for localization) on
+  `IsometrikCallPageConfig` and `IsometrikIncomingCallPage`.
+  `IsometrikCallTheme.fromColorScheme` follows the app's colours.
+  `IsometrikCallThemeScope` exposes both to custom builders.
+* **Group grid** — `IsometrikParticipantGrid` / `IsometrikGridLayout`: 2–8
+  people share the screen with no scrolling (short row on top, rows of up to
+  four in landscape), 9+ scroll, and your own tile floats in the corner once
+  it scrolls. Tiles show the name, a muted badge and a speaking border; group
+  audio calls use the same grid with avatars.
+* Notices for "<name> joined / left / declined", "Video request declined",
+  "No answer to your video request".
+* Redesigned video request card and an "Asking to switch to video…" chip with
+  Cancel.
+* Accessibility labels on every control; text scale capped so large fonts do
+  not break the layout.
+* `headerBuilder`, `statusTextStyle`, `peerNameTextStyle` and
+  `showVideoUpgradeButton` are now honoured.
+
+### Security & privacy
+
+* Android: an Accept intent must carry the ringing call's random token, kept
+  in app-private storage and inside the notification's immutable
+  `PendingIntent`. The launcher Activity is exported, so without it any app
+  on the phone could answer a call and open the microphone.
+
+* SDK logging goes through `IsometrikLog` (level + sink). RTC tokens, user
+  tokens, secrets and license keys are redacted; release builds only log
+  warnings and errors. `debugLogFullSecrets` is ignored in release builds.
+* RTC tokens are no longer passed to native code or shown on the incoming
+  call metadata.
+* The camera is no longer opened for audio calls.
+* REST calls time out (`httpTimeout`, default 20 s) instead of hanging.
+* MQTT over TLS: `mqttUseTls` (use with the broker's TLS port).
+* iOS privacy manifest declares `UserDefaults` (CA92.1) and is bundled.
+* Android: `USE_FULL_SCREEN_INTENT` and `MODIFY_AUDIO_SETTINGS` declared,
+  pending native events capped, a permission request no longer hangs when the
+  Activity goes away.
+
+### Fixes
+
+* Call waiting: when the call on hold ends on the server while another rings,
+  only the held call ends; declining the ringing call afterwards no longer
+  "returns" to the call that is over.
+* A decline whose payload names only the caller is no longer read as the
+  caller's own action: the caller now hears the busy tone and the meeting is
+  closed server-side.
+* Leave / reject are retried once after a network or server error; if they
+  still fail, the next end (or the native end event) tries again instead of
+  being skipped for two minutes.
+* A failed accept now rejects the call, so the caller stops ringing.
+* A create / accept that timed out but succeeded on the server is left
+  automatically (`IsometrikHttpClient.sendJson(onLateSuccess:)`), so nobody
+  keeps ringing for a call this device gave up on.
+* A video request accepted after it was cancelled or timed out no longer
+  turns the camera on.
+* iOS: after a call cancelled before it connected, the audio session is
+  released, so other apps' audio is no longer ducked.
+* iOS: a waiting incoming call no longer changes the audio routing of the
+  call in progress.
+* Android: the ongoing-call and screen-share services start with
+  `startService`, so a refused foreground start (Android 14 rules) can no
+  longer crash the app; a running "Ongoing call" notification survives a
+  failed refresh.
+* Android: rotating the screen (or leaving the Activity) no longer silences
+  an incoming call or cancels its no-answer timer.
+* Android notification text is localizable (`nativeStrings`).
+* Speaker routing uses LiveKit's `setSpeakerOutputPreferred` (the old API is
+  deprecated).
+
+### Earlier in this release
 
 * WhatsApp-style call controls: one frosted pill with round buttons
   (screen share · audio · camera · mic · end).
@@ -26,4 +217,4 @@
 
 ## 0.0.1
 
-* TODO: Describe initial release.
+* Initial internal release.

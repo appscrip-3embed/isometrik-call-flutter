@@ -11,7 +11,7 @@ Step-by-step guide to add this package to a Flutter app and wire calling, MQTT, 
 ```yaml
 # pubspec.yaml
 dependencies:
-  isometrik_flutter_call: ^0.0.1
+  isometrik_flutter_call: ^1.0.0
 ```
 
 ### From a path (monorepo / local checkout)
@@ -38,6 +38,8 @@ In **Xcode** → your **Runner** target → **Signing & Capabilities**:
 2. **+ Capability** → **Background Modes** → enable:
    - **Voice over IP**
    - **Remote notifications**
+   - **Audio, AirPlay, and Picture in Picture** (keeps the call audible when
+     the app is in the background without CallKit, e.g. `usePushKit: false`)
 
 Add **Privacy** strings in `ios/Runner/Info.plist` as needed, for example:
 
@@ -63,7 +65,10 @@ end
 
 Then run `flutter clean && flutter pub get && cd ios && pod install`.
 
-> **Note:** Android does not use CallKit/PushKit. REST + MQTT work; native call UI is your responsibility (e.g. ConnectionService) if you need system-level calls.
+> **Android** has no CallKit/PushKit. Incoming calls arrive over MQTT and ring
+> with a call notification (Answer / Decline, full-screen on the lock screen
+> where Android allows it); a connected call runs an "Ongoing call"
+> microphone foreground service. See §7.7.
 
 ---
 
@@ -121,17 +126,28 @@ callSdk.meetingRouter.events.listen((event) async {
       // Swift: callDetails = meeting
       break;
     case IsometrikRoutedMeetingEnded(:final meeting):
-      // Disconnect LiveKit UI + end native call
-      await callSdk.endNativeCall();
+      // Disconnect LiveKit UI + end native call. Pass the meeting id: during
+      // call waiting the ended call may not be the one ringing.
+      await callSdk.endNativeCall(
+        reason: IsometrikNativeEndReason.remoteEnded,
+        meetingId: meeting.meetingId,
+      );
       break;
-    case IsometrikRoutedMemberLeftOrRejected():
-      await callSdk.endNativeCall();
+    case IsometrikRoutedMemberLeftOrRejected(:final meeting):
+      // 1:1 only: in a group call one person leaving / declining is not the end.
+      await callSdk.endNativeCall(
+        reason: IsometrikNativeEndReason.remoteEnded,
+        meetingId: meeting.meetingId,
+      );
       break;
     case IsometrikRoutedRemotePublishingStarted():
       await callSdk.markOutgoingConnected();
       break;
-    case IsometrikRoutedLocalSessionSuperseded():
-      await callSdk.endNativeCall();
+    case IsometrikRoutedLocalSessionSuperseded(:final meeting):
+      await callSdk.endNativeCall(
+        reason: IsometrikNativeEndReason.answeredElsewhere,
+        meetingId: meeting.meetingId,
+      );
       break;
     case IsometrikRoutedCallRinging():
       // Update UI: ringing
@@ -141,6 +157,8 @@ callSdk.meetingRouter.events.listen((event) async {
       break;
     case IsometrikRoutedVideoUpgradeRejected():
     case IsometrikRoutedVideoUpgradeAccepted():
+    case IsometrikRoutedVideoUpgradeCancelled():
+      // IsometrikCallController handles all of these for IsometrikCallPage.
       break;
     case IsometrikRoutedIgnored(:final reason):
       // Optional: debug log — `reason`
@@ -148,6 +166,11 @@ callSdk.meetingRouter.events.listen((event) async {
   }
 });
 ```
+
+`IsometrikRoutedVideoUpgradeCancelled` is a subtype of
+`IsometrikRoutedIgnored`, so switches written before it existed still compile
+(it lands in the `Ignored` case). To handle it, put its case **before**
+`IsometrikRoutedIgnored()`.
 
 > Use `unawaited(...)` from `dart:async` if your linter forbids unawaited futures on `listen`.
 
@@ -254,6 +277,142 @@ If incoming VoIP works in the foreground but you see `EXC_CRASH (SIGKILL)` with 
 - Avoid blocking the main thread during app startup when a VoIP push can wake the app (heavy sync I/O, large JSON parsing on the main isolate, etc.).
 - In **Xcode → Devices**, inspect console lines prefixed with **`[ISMCall]`**: `VoIP push handling …`, `reportNewIncomingCall finished …`, `VoIP PushKit completion() after …s`. If you see **`VoIP PushKit completion FALLBACK`**, CallKit did not finish within the safety window — investigate CallKit errors or main-thread contention.
 
+### 6.2 Android: ringing when the app is closed (FCM)
+
+Over MQTT, Android rings only while the app runs. To ring when it is in the
+background or killed, as WhatsApp does, send the call as a high-priority
+**Firebase Cloud Messaging data message** and pass it to the SDK.
+
+**What the SDK does:** `handleIncomingCallPush(data)` plays the ringtone and
+shows the incoming-call notification (Answer / Decline; full screen on the
+lock screen). Answer opens the app, and the call continues like any other
+incoming call: `enableAutoCallHandling`'s `onShowCallPage` gets the
+controller. Decline, the no-answer timeout and the caller hanging up stop the
+ringing and tell the server. If the app's UI is running too, it takes the call
+over, and a call delivered by both MQTT and FCM rings once.
+
+**What your app does:** the Firebase project, `google-services.json`,
+`firebase_core` / `firebase_messaging`, registering the FCM token with the
+server that sends the push, and the code below. The SDK has no Firebase
+dependency.
+
+```dart
+import 'package:firebase_core/firebase_core.dart';
+import 'package:firebase_messaging/firebase_messaging.dart';
+import 'package:isometrik_flutter_call/isometrik_flutter_call.dart';
+
+/// Runs in a separate isolate when the app is in the background or killed:
+/// nothing from main() ran here.
+@pragma('vm:entry-point')
+Future<void> onBackgroundPush(RemoteMessage message) async {
+  final sdk = IsometrikCallSdk();
+  // Optional but recommended: with a session, the caller sees "Ringing"
+  // and Decline reaches the server at once (else at the next app start).
+  final user = await loadSignedInUser(); // your own storage
+  if (user != null) {
+    await sdk.initialize(myCallConfiguration);
+    await sdk.updateUserSession(userId: user.id, userToken: user.token);
+    sdk.meetingRouterContext.currentUserId = user.id;
+  }
+  // Returns once the phone rings. Keep this handler short: firebase_messaging
+  // runs background messages one at a time.
+  await sdk.handleIncomingCallPush(message.data);
+}
+
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await Firebase.initializeApp();
+  FirebaseMessaging.onBackgroundMessage(onBackgroundPush);
+  // App in the foreground: MQTT usually delivered the call already; the SDK
+  // rings once either way.
+  FirebaseMessaging.onMessage.listen(
+    (m) => IsometrikCallSdk().handleIncomingCallPush(m.data),
+  );
+  runApp(const MyApp());
+}
+```
+
+At app start, restore the signed-in session (`initialize`,
+`updateUserSession`) and then call `enableAutoCallHandling`, before or soon
+after the first frame: Answer from the notification can be what started the
+app, and the SDK accepts that call with this session once auto handling is
+on.
+
+`handleIncomingCallPush` returns `false` for a message that is not a call (so
+you can handle your other pushes) and on iOS, where calls come through
+PushKit (§6).
+
+**The push** (from your server, or Isometrik if it sends FCM for you):
+
+- A **data** message, no `notification` block: Android shows notification
+  messages itself and never runs the handler for them in the background.
+- `android.priority: "high"`, and a short `ttl` (about the no-answer time,
+  60 s by default) so a phone that was offline does not ring for an old call.
+- The meeting fields the iOS VoIP push and the MQTT event carry: `meetingId`
+  (or `callId`), `createdBy`, `initiatorName` (shown as the caller),
+  `customType` (`AudioCall` / `VideoCall`) or `audioOnly`, `members`. Values
+  can be strings or JSON strings (FCM data values are strings), flat or under
+  one `payload` / `data` / `meeting` key.
+- **When the caller cancels**, send the same push with
+  `"action": "meetingEndedDueToNoUserPublishing"`. A closed app has no MQTT,
+  so without it the phone rings until the no-answer time.
+
+```json
+{
+  "message": {
+    "token": "<device FCM token>",
+    "android": { "priority": "high", "ttl": "60s" },
+    "data": {
+      "meetingId": "6745…",
+      "createdBy": "<caller user id>",
+      "initiatorName": "Alice",
+      "customType": "AudioCall",
+      "members": "[{\"memberId\":\"…\",\"memberName\":\"Alice\"}]"
+    }
+  }
+}
+```
+
+**Also:**
+
+- Ask for the notification permission (Android 13+) when the user signs in:
+  a killed app has no screen to ask from, and without it the call cannot
+  ring. Android 14+: see `USE_FULL_SCREEN_INTENT` in §7.7.
+- The ringtone plays from your app's process. Android may freeze or end a
+  background process; Answer, Decline and the cancel push wake it, so send
+  the cancel push.
+- Test on a real device with the app swiped away, and with the screen
+  locked. A **force-stopped** app (Settings → Force stop) gets no pushes
+  until the user opens it again; that is Android's rule. Some manufacturers
+  also stop background apps (docs/PRODUCTION_CHECKLIST.md §4).
+
+### 6.3 Android: incoming call screen and lock screen
+
+Pass `onShowIncomingCall` to `enableAutoCallHandling` and a ringing call gets
+the full incoming screen (caller, photo, Accept / Decline), as in WhatsApp:
+
+```dart
+sdk.enableAutoCallHandling(
+  onShowCallPage: (c) => IsometrikCallPage.show(context, controller: c),
+  onShowIncomingCall: (call) =>
+      IsometrikIncomingCallPage.show(context, sdk: sdk, call: call),
+);
+```
+
+- The page closes itself when the call is answered (here or from the
+  notification), declined, cancelled by the caller or times out.
+- While the app is in front, the incoming notification is posted silently, so
+  no heads-up covers the page. In the background it rings as before.
+- Without `onShowIncomingCall`, Android calls ring as a notification only.
+
+**Lock screen.** By default a call on a locked phone rings as a notification,
+and Accept asks the user to unlock. `androidShowCallOverLockScreen: true`
+shows the app over the lock screen while a call rings or is live (no unlock
+needed, as in WhatsApp) and resets this when it ends. Turn it on only if the
+call page stays on top while the phone is locked: a Flutter app is usually
+one Activity, so leaving or minimizing the call page would show the rest of
+your app without unlocking.
+
 ---
 
 ## 7. Login API (optional)
@@ -267,7 +426,8 @@ final auth = await callSdk.login(email: email, password: password);
 ## 7.0 iOS without CallKit (`usePushKit: false`)
 
 There is no system incoming screen in this mode, so pass `onShowIncomingCall`
-and show the SDK's ringing page:
+and show the SDK's ringing page (the same callback drives Android's incoming
+screen, §6.3):
 
 ```dart
 sdk.enableAutoCallHandling(
@@ -331,9 +491,10 @@ Custom UIs: `controller.audioRoutes`, `selectedAudioRoute`,
 `hasExternalAudioDevice`, `selectAudioRoute(route)`, `refreshAudioRoutes()`.
 Routes update live as devices connect or disconnect.
 
-**Android** — Bluetooth headsets on Android 12+ need `BLUETOOTH_CONNECT`
-(declared in the host manifest and granted at runtime). Without it only the
-speaker, earpiece and wired headsets are offered.
+**Android** — Bluetooth headsets on Android 12+ need `BLUETOOTH_CONNECT`.
+Declare it in the host manifest; the SDK then asks for it together with the
+microphone (a denial never blocks the call). Without it only the speaker,
+earpiece and wired headsets are offered.
 
 ## 7.3 Adding people to a call
 
@@ -357,15 +518,151 @@ when more than one remote participant is in the room.
 
 ---
 
+## 7.4 Turning on video in an audio call
+
+`IsometrikCallConfiguration.videoUpgradeMode` decides what the camera button
+does on an audio call:
+
+| Mode | 1:1 audio call | Group call |
+| --- | --- | --- |
+| `requestApproval` (default) | Sends a request; the other person sees "<name> wants to switch to video" with **Not now / Switch**. You see "Asking to switch to video…" with **Cancel**; no answer in 30 s cancels it. Both asking at once switches straight away. | Camera turns on |
+| `direct` | Camera turns on; the other side just sees your video (Teams / Meet) | Camera turns on |
+| `disabled` | No camera button on audio calls | No camera button |
+
+Once either side has video, the camera button simply turns your camera on and
+off. Video switches the audio to the loudspeaker unless a headset or
+Bluetooth device is in use. Custom UIs: `controller.toggleCamera()`,
+`canToggleCamera`, `isVideoUpgradePending`, `cancelVideoUpgradeRequest()`,
+`videoUpgradeRequestTimeout`.
+
+Mixed calls work as expected: people with their camera off show an avatar
+tile with their name, people with video show video, in the same grid.
+
+## 7.5 Theme, fonts and text
+
+```dart
+IsometrikCallPage(
+  controller: controller,
+  config: IsometrikCallPageConfig(
+    // Start from your app's colours, or set any field of IsometrikCallTheme.
+    theme: IsometrikCallTheme.fromColorScheme(
+      Theme.of(context).colorScheme,
+      fontFamily: 'Inter',
+    ).copyWith(tileRadius: 20, controlButtonSize: 60),
+    strings: IsometrikCallStrings(
+      calling: 'Appel…',
+      videoUpgradeRequest: (name) => '$name veut passer en vidéo',
+    ),
+  ),
+);
+```
+
+Pass the same `theme` / `strings` to `IsometrikIncomingCallPage.show`.
+Widgets you return from `headerBuilder` and other builders can read them with
+`IsometrikCallThemeScope.of(context)` / `.stringsOf(context)`. Text on the call
+screens stops growing at `theme.maxTextScale` (default 1.3×) so large
+accessibility fonts never push controls off screen.
+
+Android notification text (incoming call, ongoing call, screen sharing,
+channel names) comes from `IsometrikCallConfiguration.nativeStrings`.
+
+## 7.6 Group call layout
+
+| People (incl. you) | Portrait | Landscape |
+| --- | --- | --- |
+| 2 | stacked halves | side by side |
+| 3 | 1 on top, 2 below | 3 across |
+| 4 | 2 × 2 | 2 × 2 |
+| 5–8 | short row on top, then rows of 2 | rows of 3–4 |
+| 9+ | scrolling, 2 columns; your tile floats bottom-right | 4 columns |
+
+Each tile shows the name, a muted badge and a border while that person
+speaks. Use `IsometrikParticipantGrid` / `IsometrikGridLayout` in your own UI
+for the same behaviour.
+
+## 7.7 Sounds, background and Android notifications
+
+- **Sounds** — ringback from the moment the call is placed until it is
+  answered (also while the other phone is still being reached, as in
+  WhatsApp / Teams; on the loudspeaker for video calls), a busy tone when they
+  decline, a short tone when they hang up. Turn any off with
+  `callSounds: IsometrikCallSounds(busy: false)` or all with
+  `IsometrikCallSounds.none()`. The incoming ringtone is the system one (iOS
+  CallKit, Android `androidIncomingRingtoneUri` or the default ringtone).
+- **Network** — when the connection drops, the call screen shows
+  "Reconnecting…" (`IsometrikCallStrings.reconnecting`,
+  `IsometrikCallController.isReconnecting`) while media reconnects. If it
+  cannot, the call ends. On a 1:1 call, if the other phone drops out (crash,
+  no network, battery) and is not back within 30 s, the call ends too.
+- **Background** — the camera pauses when the app goes to the background and
+  resumes when it returns; audio continues. Android keeps the microphone
+  alive with an "Ongoing call" foreground service whose notification has a
+  **Hang up** button (`androidOngoingCallNotification: false` to manage this
+  yourself).
+- **Android permissions** — the plugin declares `INTERNET`,
+  `ACCESS_NETWORK_STATE`, `POST_NOTIFICATIONS`, `USE_FULL_SCREEN_INTENT`,
+  `FOREGROUND_SERVICE_MICROPHONE`, `FOREGROUND_SERVICE_MEDIA_PROJECTION`,
+  `MODIFY_AUDIO_SETTINGS` and `VIBRATE`. Add `BLUETOOTH_CONNECT` for Bluetooth
+  headsets on Android 12+.
+  On Android 14+, Google Play keeps `USE_FULL_SCREEN_INTENT` granted only for
+  apps whose core feature is calling; if `NotificationManager.canUseFullScreenIntent()`
+  is false, the call rings as a heads-up notification — offer a shortcut to
+  the "Full-screen notifications" setting.
+
+## 7.8 Call log
+
+```dart
+IsometrikCallSdk.instance.callLog.listen((IsometrikCallLogEntry e) {
+  // e.direction  (outgoing / incoming)
+  // e.endReason  (completed, cancelled, declined, noAnswer, missed,
+  //               answeredElsewhere, failed)
+  // e.startedAt, e.connectedAt, e.endedAt, e.duration
+  // e.isVideo, e.isGroup, e.peerName, e.peerImageUrl
+  saveToHistory(e.toJson());
+});
+```
+
+One entry per call, including missed calls that rang while the app was in the
+background (as long as the app process was alive). The SDK does not store
+entries. On iOS the same calls show in the Phone app's Recents
+(`includeCallsInRecents`, default on).
+
+## 7.9 Logging and security
+
+```dart
+IsometrikLog.level = IsometrikLogLevel.info; // debug builds default to debug
+IsometrikLog.sink = (level, tag, message, {error, stackTrace}) {
+  crashReporter.log('[$tag] $message');
+};
+```
+
+Tokens, secrets and license keys are redacted before a line reaches the sink.
+Release builds log warnings and errors only.
+
+- Turn on `mqttUseTls` (with the TLS port of your MQTT broker): the broker
+  credentials are sent when connecting.
+- `appSecret`, `userSecret` and `licenseKey` ship inside the app. Keep them
+  out of source control and rotate them in the Isometrik dashboard if they
+  leak.
+
+---
+
 ## 8. Checklist
 
 - [ ] `initialize` + `updateUserSession` before REST/MQTT that need user token  
 - [ ] iOS capabilities + plist usage strings  
 - [ ] `registerForVoipPushes` on iOS  
+- [ ] Android: FCM data push → `handleIncomingCallPush`, plus the end push (§6.2)  
+- [ ] Android: `onShowIncomingCall` for the incoming screen; decide on `androidShowCallOverLockScreen` (§6.3)  
 - [ ] `connectMqtt` after session ready  
 - [ ] `attachMeetingRouterToMqtt` + listen to `meetingRouter.events`  
 - [ ] Set `uiMeetingId` / `callAnsweredByDeviceId` from your call UI  
 - [ ] `logout` or `detachMeetingRouter` when signing out  
 - [ ] iOS screen share: Broadcast Upload Extension + App Group + `RTC*` plist keys (§7.1)  
+- [ ] Choose `videoUpgradeMode` (§7.4) and pass your `theme` / `strings` (§7.5)  
+- [ ] Android: `BLUETOOTH_CONNECT` in the app manifest (§7.7)  
+- [ ] Store `callLog` entries if you show a call history (§7.8)  
+- [ ] `mqttUseTls: true` and credentials kept out of git (§7.9)  
 
 For layer details, see **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
+Before release, go through **[docs/PRODUCTION_CHECKLIST.md](docs/PRODUCTION_CHECKLIST.md)**.

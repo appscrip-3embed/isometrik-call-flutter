@@ -69,10 +69,49 @@ class MethodChannelIsometrikFlutterCall extends IsometrikFlutterCallPlatform {
   }
 
   @override
-  Future<void> endCurrentCall({String? callId}) async {
+  Future<void> endCurrentCall({String? callId, String reason = 'local'}) async {
     await methodChannel.invokeMethod<void>('endCurrentCall', {
       'callId': callId,
+      'reason': reason,
     });
+  }
+
+  @override
+  Future<void> startCallTone({
+    required String tone,
+    bool speaker = false,
+  }) async {
+    await methodChannel.invokeMethod<void>('startCallTone', {
+      'tone': tone,
+      'speaker': speaker,
+    });
+  }
+
+  @override
+  Future<void> stopCallTone({bool restoreAudioMode = false}) async {
+    await methodChannel.invokeMethod<void>('stopCallTone', {
+      'restoreAudioMode': restoreAudioMode,
+    });
+  }
+
+  @override
+  Future<void> startOngoingCallService({
+    required String title,
+    required bool hasVideo,
+    int? connectedAtMillis,
+    String? callId,
+  }) async {
+    await methodChannel.invokeMethod<void>('startOngoingCallService', {
+      'title': title,
+      'hasVideo': hasVideo,
+      'connectedAtMillis': connectedAtMillis,
+      'callId': callId,
+    });
+  }
+
+  @override
+  Future<void> stopOngoingCallService() async {
+    await methodChannel.invokeMethod<void>('stopOngoingCallService');
   }
 
   @override
@@ -148,6 +187,22 @@ class MethodChannelIsometrikFlutterCall extends IsometrikFlutterCallPlatform {
   @override
   Future<void> stopIncomingRinger() async {
     await methodChannel.invokeMethod<void>('stopIncomingRinger');
+  }
+
+  @override
+  Future<bool> answerIncomingCall({required String callId}) async {
+    final handled = await methodChannel.invokeMethod<bool>(
+      'answerIncomingCall',
+      {'callId': callId},
+    );
+    return handled ?? false;
+  }
+
+  @override
+  Future<void> setInAppIncomingUi({required bool enabled}) async {
+    await methodChannel.invokeMethod<void>('setInAppIncomingUi', {
+      'enabled': enabled,
+    });
   }
 
   @override

@@ -1,10 +1,12 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../models/models.dart';
 import '../sdk/isometrik_call_sdk.dart';
 import 'initials.dart';
+import 'isometrik_call_theme.dart';
 
 /// Full-screen ringing UI with Accept / Decline, for when the SDK has no
 /// system incoming screen ([IsometrikCallSdk.usesInAppIncomingUi], i.e. iOS
@@ -24,10 +26,17 @@ class IsometrikIncomingCallPage extends StatefulWidget {
     required this.call,
     this.appName,
     this.appIcon,
+    this.theme,
+    this.strings,
   });
 
   final IsometrikCallSdk sdk;
   final IsometrikIncomingCall call;
+
+  /// Same theme / strings as the call page (`IsometrikCallPageConfig`), so
+  /// ringing and in-call screens match.
+  final IsometrikCallTheme? theme;
+  final IsometrikCallStrings? strings;
 
   /// Host app name for the top line ("`<appName> Audio`"). Without it the line
   /// reads "Audio call" / "Video call".
@@ -42,6 +51,8 @@ class IsometrikIncomingCallPage extends StatefulWidget {
     required IsometrikIncomingCall call,
     String? appName,
     Widget? appIcon,
+    IsometrikCallTheme? theme,
+    IsometrikCallStrings? strings,
     bool useRootNavigator = true,
   }) {
     return Navigator.of(context, rootNavigator: useRootNavigator).push<void>(
@@ -53,6 +64,8 @@ class IsometrikIncomingCallPage extends StatefulWidget {
           call: call,
           appName: appName,
           appIcon: appIcon,
+          theme: theme,
+          strings: strings,
         ),
         transitionsBuilder: (_, animation, _, child) =>
             FadeTransition(opacity: animation, child: child),
@@ -121,13 +134,34 @@ class _IsometrikIncomingCallPageState extends State<IsometrikIncomingCallPage> {
 
   @override
   Widget build(BuildContext context) {
+    final theme = widget.theme ?? const IsometrikCallTheme();
+    final strings = widget.strings ?? const IsometrikCallStrings();
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: SystemUiOverlayStyle.light,
+      child: IsometrikCallThemeScope.wrap(
+        theme: theme,
+        strings: strings,
+        child: Builder(
+          builder: (BuildContext context) =>
+              _buildContent(context, theme, strings),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildContent(
+    BuildContext context,
+    IsometrikCallTheme theme,
+    IsometrikCallStrings strings,
+  ) {
     final call = widget.call;
-    // Top line like CallKit: "<App> Audio" / "<App> Video". The title below
-    // is the group name for a group call, the caller for 1:1.
+    // Top line like CallKit: "<App> · Voice call". The title below is the
+    // group name for a group call, the caller for 1:1.
     final appName = widget.appName?.trim() ?? '';
-    final kind = call.hasVideo ? 'Video' : 'Audio';
-    final topLine = appName.isEmpty ? '$kind call' : '$appName $kind';
+    final kind = call.hasVideo ? strings.videoCall : strings.voiceCall;
+    final topLine = appName.isEmpty ? kind : '$appName · $kind';
     final appIcon = widget.appIcon;
+    final initiator = call.initiatorName?.trim() ?? '';
     return PopScope(
       // Back = decline, like swiping away a ringing call.
       canPop: _closed,
@@ -135,13 +169,15 @@ class _IsometrikIncomingCallPageState extends State<IsometrikIncomingCallPage> {
         if (!didPop) unawaited(_decline());
       },
       child: Scaffold(
-        backgroundColor: const Color(0xFF0D1019),
+        backgroundColor: theme.backgroundGradient.firstOrNull ?? Colors.black,
         body: DecoratedBox(
-          decoration: const BoxDecoration(
+          decoration: BoxDecoration(
             gradient: LinearGradient(
               begin: Alignment.topCenter,
               end: Alignment.bottomCenter,
-              colors: <Color>[Color(0xFF05070D), Color(0xFF141A23)],
+              colors: theme.backgroundGradient.length >= 2
+                  ? theme.backgroundGradient
+                  : const <Color>[Color(0xFF05070D), Color(0xFF141A23)],
             ),
           ),
           child: SafeArea(
@@ -165,9 +201,8 @@ class _IsometrikIncomingCallPageState extends State<IsometrikIncomingCallPage> {
                           topLine,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            color: Colors.white70,
-                            fontSize: 18,
+                          style: theme.resolvedStatusStyle.copyWith(
+                            fontSize: 16,
                             fontWeight: FontWeight.w500,
                           ),
                         ),
@@ -175,7 +210,7 @@ class _IsometrikIncomingCallPageState extends State<IsometrikIncomingCallPage> {
                     ],
                   ),
                 ),
-                const SizedBox(height: 8),
+                const SizedBox(height: 10),
                 Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 24),
                   child: Text(
@@ -183,13 +218,25 @@ class _IsometrikIncomingCallPageState extends State<IsometrikIncomingCallPage> {
                     textAlign: TextAlign.center,
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 34,
+                    style: theme.resolvedTitleStyle.copyWith(
+                      fontSize: 32,
                       fontWeight: FontWeight.w700,
                     ),
                   ),
                 ),
+                if (call.isGroupCall && initiator.isNotEmpty) ...<Widget>[
+                  const SizedBox(height: 6),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 24),
+                    child: Text(
+                      initiator,
+                      textAlign: TextAlign.center,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.resolvedStatusStyle,
+                    ),
+                  ),
+                ],
                 const Spacer(flex: 2),
                 _Avatar(name: call.callerName, imageUrl: call.callerImageUrl),
                 const Spacer(flex: 3),
@@ -200,16 +247,16 @@ class _IsometrikIncomingCallPageState extends State<IsometrikIncomingCallPage> {
                     children: <Widget>[
                       _RoundAction(
                         icon: Icons.call_end_rounded,
-                        label: 'Decline',
-                        color: Colors.red,
+                        label: strings.decline,
+                        color: theme.dangerColor,
                         onTap: _busy ? null : _decline,
                       ),
                       _RoundAction(
                         icon: call.hasVideo
                             ? Icons.videocam_rounded
                             : Icons.call_rounded,
-                        label: 'Accept',
-                        color: Colors.green,
+                        label: strings.accept,
+                        color: theme.accentColor,
                         onTap: _busy ? null : _answer,
                       ),
                     ],
@@ -232,30 +279,37 @@ class _Avatar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final theme = IsometrikCallThemeScope.of(context);
     final fallback = Center(
       child: Text(
         isometrikInitials(name),
-        style: const TextStyle(
+        style: TextStyle(
           color: Colors.white,
           fontSize: 44,
           fontWeight: FontWeight.w600,
+          fontFamily: theme.fontFamily,
         ),
       ),
     );
     final url = imageUrl?.trim() ?? '';
+    const size = 120.0;
     return Container(
-      width: 120,
-      height: 120,
+      width: size,
+      height: size,
       decoration: BoxDecoration(
         shape: BoxShape.circle,
-        color: const Color(0xFF2A3140),
+        color: theme.avatarColorFor(name),
         border: Border.all(color: Colors.white24, width: 2),
       ),
       clipBehavior: Clip.antiAlias,
       child: url.isEmpty
           ? fallback
-          : Image.network(
-              url,
+          : Image(
+              image: ResizeImage(
+                NetworkImage(url),
+                width: (size * MediaQuery.devicePixelRatioOf(context)).round(),
+                policy: ResizeImagePolicy.fit,
+              ),
               fit: BoxFit.cover,
               errorBuilder: (_, _, _) => fallback,
             ),
@@ -281,20 +335,31 @@ class _RoundAction extends StatelessWidget {
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
-        Material(
-          color: onTap == null ? color.withValues(alpha: 0.4) : color,
-          shape: const CircleBorder(),
-          child: InkWell(
-            customBorder: const CircleBorder(),
-            onTap: onTap,
-            child: Padding(
-              padding: const EdgeInsets.all(20),
-              child: Icon(icon, color: Colors.white, size: 32),
+        Semantics(
+          button: true,
+          label: label,
+          child: Material(
+            color: onTap == null ? color.withValues(alpha: 0.4) : color,
+            shape: const CircleBorder(),
+            child: InkWell(
+              customBorder: const CircleBorder(),
+              onTap: onTap,
+              child: Padding(
+                padding: const EdgeInsets.all(20),
+                child: Icon(icon, color: Colors.white, size: 32),
+              ),
             ),
           ),
         ),
         const SizedBox(height: 10),
-        Text(label, style: const TextStyle(color: Colors.white, fontSize: 14)),
+        ExcludeSemantics(
+          child: Text(
+            label,
+            style: IsometrikCallThemeScope.of(
+              context,
+            ).resolvedBodyStyle.copyWith(fontSize: 14),
+          ),
+        ),
       ],
     );
   }

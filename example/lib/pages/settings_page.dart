@@ -21,7 +21,9 @@ class _SettingsPageState extends State<SettingsPage> {
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) => _loadIosPushDiagnostics());
+    WidgetsBinding.instance.addPostFrameCallback(
+      (_) => _loadIosPushDiagnostics(),
+    );
   }
 
   Future<void> _loadIosPushDiagnostics() async {
@@ -30,15 +32,13 @@ class _SettingsPageState extends State<SettingsPage> {
     final rows = await c.sdk.native.getIosPushKitDiagnostics();
     if (!mounted) return;
     final enc = const JsonEncoder.withIndent('  ');
-    final lines = rows
-        .map((Map<String, dynamic> r) {
-          try {
-            return enc.convert(r);
-          } catch (_) {
-            return r.toString();
-          }
-        })
-        .toList();
+    final lines = rows.map((Map<String, dynamic> r) {
+      try {
+        return enc.convert(r);
+      } catch (_) {
+        return r.toString();
+      }
+    }).toList();
     setState(() {
       _iosPushKitDiagLines = lines;
     });
@@ -78,6 +78,18 @@ class _SettingsPageState extends State<SettingsPage> {
           ),
           const Divider(height: 32),
           const Text(
+            'Recent calls',
+            style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+          ),
+          if (c.recentCalls.isEmpty)
+            const ListTile(
+              subtitle: Text('Calls you make or receive appear here'),
+            )
+          else
+            for (final IsometrikCallLogEntry e in c.recentCalls.take(10))
+              _CallLogTile(entry: e),
+          const Divider(height: 32),
+          const Text(
             'Connections',
             style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
           ),
@@ -114,18 +126,18 @@ class _SettingsPageState extends State<SettingsPage> {
             subtitle: const Text('Stops MQTT → router pipeline'),
             onTap: () {
               c.sdk.detachMeetingRouter();
-              ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(content: Text('Router detached')),
-              );
+              ScaffoldMessenger.of(
+                context,
+              ).showSnackBar(const SnackBar(content: Text('Router detached')));
             },
           ),
           ListTile(
             title: const Text('Attach meeting router'),
             onTap: () {
               c.sdk.attachMeetingRouterToMqtt();
-              ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(content: Text('Router attached')),
-              );
+              ScaffoldMessenger.of(
+                context,
+              ).showSnackBar(const SnackBar(content: Text('Router attached')));
             },
           ),
           const Divider(height: 32),
@@ -174,7 +186,8 @@ class _SettingsPageState extends State<SettingsPage> {
               ),
               TextButton(
                 onPressed: () async {
-                  final ok = await showDialog<bool>(
+                  final ok =
+                      await showDialog<bool>(
                         context: context,
                         builder: (BuildContext ctx) => AlertDialog(
                           title: const Text('Clear VoIP diagnostics?'),
@@ -259,10 +272,7 @@ class _SettingsPageState extends State<SettingsPage> {
                   style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
                 ),
               ),
-              TextButton(
-                onPressed: c.clearApiLogs,
-                child: const Text('Clear'),
-              ),
+              TextButton(onPressed: c.clearApiLogs, child: const Text('Clear')),
             ],
           ),
           const Text(
@@ -299,6 +309,41 @@ class _SettingsPageState extends State<SettingsPage> {
                   ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+/// One [IsometrikCallLogEntry] from `IsometrikCallSdk.callLog`.
+class _CallLogTile extends StatelessWidget {
+  const _CallLogTile({required this.entry});
+
+  final IsometrikCallLogEntry entry;
+
+  @override
+  Widget build(BuildContext context) {
+    final missed = entry.isMissed;
+    final icon = switch (entry.direction) {
+      IsometrikCallDirection.outgoing => Icons.call_made,
+      IsometrikCallDirection.incoming =>
+        missed ? Icons.call_missed : Icons.call_received,
+    };
+    final kind = entry.isGroup
+        ? 'Group'
+        : entry.isVideo
+        ? 'Video'
+        : 'Voice';
+    final detail = entry.wasConnected
+        ? IsometrikCallController.formatDuration(entry.duration)
+        : entry.endReason.name;
+    return ListTile(
+      dense: true,
+      leading: Icon(icon, color: missed ? Colors.red : null),
+      title: Text(entry.peerName ?? entry.meetingId),
+      subtitle: Text('$kind · $detail'),
+      trailing: Text(
+        TimeOfDay.fromDateTime(entry.startedAt).format(context),
+        style: Theme.of(context).textTheme.bodySmall,
       ),
     );
   }

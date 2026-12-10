@@ -68,10 +68,9 @@ class IsometrikScreenCaptureService : Service() {
             manager?.createNotificationChannel(
                 NotificationChannel(
                     CHANNEL_ID,
-                    "Screen sharing",
+                    IsometrikNativeStrings.screenSharingTitle,
                     NotificationManager.IMPORTANCE_LOW,
                 ).apply {
-                    description = "Shown while your screen is shared in a call"
                     setShowBadge(false)
                 },
             )
@@ -91,8 +90,8 @@ class IsometrikScreenCaptureService : Service() {
             ?: android.R.drawable.ic_menu_share
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(icon)
-            .setContentTitle("Sharing your screen")
-            .setContentText("Your screen is visible to others in the call")
+            .setContentTitle(IsometrikNativeStrings.screenSharingTitle)
+            .setContentText(IsometrikNativeStrings.screenSharingText)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setCategory(NotificationCompat.CATEGORY_CALL)
@@ -124,7 +123,10 @@ class IsometrikScreenCaptureService : Service() {
             pendingStart = onReady
             try {
                 val intent = Intent(context, IsometrikScreenCaptureService::class.java)
-                ContextCompat.startForegroundService(context, intent)
+                // startService (the app is in the foreground right after the consent
+                // dialog): a failed startForeground then reports an error through
+                // [onReady] instead of crashing the app.
+                context.startService(intent)
             } catch (e: Exception) {
                 completePending(e)
             }
