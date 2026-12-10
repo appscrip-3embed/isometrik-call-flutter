@@ -108,6 +108,71 @@ class IsometrikMeetingRepository {
     );
   }
 
+  /// `GET /meetings/v1/members` — everyone invited to [meetingId].
+  Future<IsometrikResult<IsometrikMeetingMembersList>> getMeetingMembers({
+    required String meetingId,
+  }) {
+    return _client.sendJson<IsometrikMeetingMembersList>(
+      IsometrikEndpoint(
+        path: IsometrikApiPaths.meetingMembers,
+        method: IsometrikHttpMethod.get,
+        query: <String, String>{'meetingId': meetingId},
+      ),
+      decode: IsometrikMeetingMembersList.fromJson,
+    );
+  }
+
+  /// `GET /meetings/v1/eligible/members` — users who can be added.
+  Future<IsometrikResult<List<IsometrikEligibleMember>>> getEligibleMembers({
+    required String meetingId,
+    String? searchTag,
+    int skip = 0,
+    int limit = 20,
+  }) async {
+    final tag = searchTag?.trim() ?? '';
+    final r = await _client.sendJson<IsometrikEligibleMembersList>(
+      IsometrikEndpoint(
+        path: IsometrikApiPaths.eligibleMeetingMembers,
+        method: IsometrikHttpMethod.get,
+        query: <String, String>{
+          'meetingId': meetingId,
+          'skip': '$skip',
+          'limit': '$limit',
+          if (tag.isNotEmpty) 'searchTag': tag,
+        },
+      ),
+      decode: IsometrikEligibleMembersList.fromJson,
+    );
+    return r.when(
+      success: (data) => IsometrikSuccess(data.members),
+      failure: IsometrikFailure.new,
+    );
+  }
+
+  /// `PUT /meetings/v1/members` — add [memberIds] to [meetingId].
+  ///
+  /// The server routes only GET / PUT here; POST returns "Endpoint not found".
+  Future<IsometrikResult<Null>> addMeetingMembers({
+    required String meetingId,
+    required List<String> memberIds,
+  }) async {
+    final r = await _client.sendJson<IsometrikMeetingAck>(
+      const IsometrikEndpoint(
+        path: IsometrikApiPaths.meetingMembers,
+        method: IsometrikHttpMethod.put,
+      ),
+      body: IsometrikAddMeetingMembersRequest(
+        meetingId: meetingId,
+        members: memberIds,
+      ).toJson(),
+      decode: IsometrikMeetingAck.fromJson,
+    );
+    return r.when(
+      success: (_) => const IsometrikSuccess<Null>(null),
+      failure: IsometrikFailure.new,
+    );
+  }
+
   Future<IsometrikResult<Null>> publishMessage({
     required String meetingId,
     required String deviceId,

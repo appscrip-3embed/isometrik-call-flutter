@@ -147,3 +147,21 @@ class IsometrikUpdateUserRequest {
     'apnsDeviceToken': apnsDeviceToken,
   };
 }
+
+/// Body for `PUT /meetings/v1/members` — add people to a running meeting.
+class IsometrikAddMeetingMembersRequest {
+  const IsometrikAddMeetingMembersRequest({
+    required this.meetingId,
+    required this.members,
+  });
+
+  final String meetingId;
+
+  /// User ids to add.
+  final List<String> members;
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'members': members,
+    'meetingId': meetingId,
+  };
+}

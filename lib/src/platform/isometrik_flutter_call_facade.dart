@@ -2,6 +2,7 @@ import 'package:flutter/services.dart';
 
 import '../../isometrik_flutter_call_platform_interface.dart';
 import '../configuration/isometrik_call_configuration.dart';
+import '../models/audio_route.dart';
 
 /// Small UI helper for outgoing target (not the same as API `IsometrikDirectoryUser`).
 class IsometrikCallDisplayUser {
@@ -105,6 +106,17 @@ class IsometrikFlutterCall {
 
   Future<void> setSpeaker(bool isSpeakerOn) {
     return IsometrikFlutterCallPlatform.instance.setSpeaker(isSpeakerOn);
+  }
+
+  /// Audio outputs available now. Empty when the platform can't list them.
+  Future<List<IsometrikAudioRoute>> getAudioRoutes() async {
+    final raw = await IsometrikFlutterCallPlatform.instance.getAudioRoutes();
+    return IsometrikAudioRoute.listFrom(raw);
+  }
+
+  /// Sends call audio to [route].
+  Future<void> setAudioRoute(IsometrikAudioRoute route) {
+    return IsometrikFlutterCallPlatform.instance.setAudioRoute(route.id);
   }
 
   Future<bool> canMakeOutgoingCall() {
@@ -262,11 +274,10 @@ class IsometrikFlutterCall {
   }
 
   Stream<IsometrikNativeCallEvent> get events {
-    return _sharedEvents ??=
-        IsometrikFlutterCallPlatform.instance
-            .events()
-            .map(IsometrikNativeCallEvent.fromMap)
-            .asBroadcastStream();
+    return _sharedEvents ??= IsometrikFlutterCallPlatform.instance
+        .events()
+        .map(IsometrikNativeCallEvent.fromMap)
+        .asBroadcastStream();
   }
 
   /// iOS: reads a **ring buffer** in `UserDefaults` written on each VoIP push (keys only, outcomes).

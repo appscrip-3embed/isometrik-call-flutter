@@ -63,6 +63,9 @@ public class IsometrikFlutterCallPlugin: NSObject, FlutterPlugin, FlutterStreamH
   private var methodChannel: FlutterMethodChannel?
   private var eventChannel: FlutterEventChannel?
   private var eventSink: FlutterEventSink?
+  /// Call events emitted before Dart listens (killed-state PushKit / CallKit Accept).
+  /// Replayed in order from `onListen`.
+  private var pendingCallEvents: [[String: Any]] = []
 
   private var pushRegistry: PKPushRegistry?
   private let callController = CXCallController()
@@ -161,11 +164,16 @@ public class IsometrikFlutterCallPlugin: NSObject, FlutterPlugin, FlutterStreamH
       "isSpeakerOn": onSpeaker,
       "callId": activeCallId as Any,
     ])
+    sendEvent(type: "audioRoutesChanged", payload: [
+      "routes": IsometrikVoipAudioCoordinator.shared.availableAudioRoutes(),
+      "callId": activeCallId as Any,
+    ])
   }
 
   public func onListen(withArguments arguments: Any?, eventSink events: @escaping FlutterEventSink) -> FlutterError? {
     eventSink = events
     replayPushKitVoipTokenToDartIfAvailable()
+    flushPendingCallEvents()
     return nil
   }
 
@@ -221,6 +229,19 @@ public class IsometrikFlutterCallPlugin: NSObject, FlutterPlugin, FlutterStreamH
     case "setSpeaker":
       let args = call.arguments as? [String: Any] ?? [:]
       setSpeaker(args["isSpeakerOn"] as? Bool ?? false, result: result)
+    case "getAudioRoutes":
+      result(IsometrikVoipAudioCoordinator.shared.availableAudioRoutes())
+    case "setAudioRoute":
+      let args = call.arguments as? [String: Any] ?? [:]
+      guard let routeId = args["routeId"] as? String, !routeId.isEmpty else {
+        result(FlutterError(code: "invalid_args", message: "routeId is required", details: nil))
+        return
+      }
+      if IsometrikVoipAudioCoordinator.shared.selectAudioRoute(id: routeId) {
+        result(nil)
+      } else {
+        result(FlutterError(code: "route_unavailable", message: "Audio route \(routeId) is not available", details: nil))
+      }
     case "canMakeOutgoingCall":
       result(canMakeOutgoingCall())
     case "reportOutgoingCallConnected":
@@ -498,27 +519,28 @@ public class IsometrikFlutterCallPlugin: NSObject, FlutterPlugin, FlutterStreamH
     }
   }
 
+  /// CallKit line 2 for a Dart-reported call: the group name for a group call
+  /// (like WhatsApp / Teams — never the caller, never a "(Group)" suffix),
+  /// otherwise the caller name Dart resolved.
   private func resolvedIncomingDisplayName(
     baseCallerName: String,
     metadata: [String: Any]
   ) -> String {
-    let isGroupFlag: Bool = {
-      if let v = metadata["isGroupCall"] as? Bool { return v }
-      if let v = metadata["isGroupCall"] as? Int { return v != 0 }
-      if let v = metadata["isGroupCall"] as? String {
-        let n = v.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return n == "true" || n == "1"
-      }
-      return false
-    }()
-    let customType = (metadata["customType"] as? String)?
-      .trimmingCharacters(in: .whitespacesAndNewlines)
-      .lowercased() ?? ""
-    let isGroupByType = customType == "groupcall" || customType == "group_call"
-    let isGroupCall = isGroupFlag || isGroupByType
-    if !isGroupCall { return baseCallerName }
-    if baseCallerName.localizedCaseInsensitiveContains("(Group)") { return baseCallerName }
-    return "\(baseCallerName) (Group)"
+    return Self.voipGroupTitle(from: metadata) ?? baseCallerName
+  }
+
+  /// Group name from a meeting / VoIP payload, or nil for a 1:1 call.
+  ///
+  /// Same rule as Dart `IsometrikMeeting.isGroupMeeting`: 1:1 meetings always
+  /// carry the placeholder description `"NA"`, so a real title means a group.
+  /// **Reuse:** PushKit → CallKit and Dart → `reportIncomingCall` both use this.
+  static func voipGroupTitle(from payload: [String: Any]) -> String? {
+    for key in ["meetingDescription", "groupName", "conversationTitle"] {
+      guard let raw = payload[key] as? String else { continue }
+      let title = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+      if !title.isEmpty && title.uppercased() != "NA" { return title }
+    }
+    return nil
   }
 
   private func startOutgoingCall(
@@ -637,7 +659,22 @@ public class IsometrikFlutterCallPlugin: NSObject, FlutterPlugin, FlutterStreamH
 
   private func sendEvent(type: String, payload: [String: Any]) {
     let safePayload = Self.sanitizeForStandardMessageCodec(payload) as? [String: Any] ?? [:]
-    eventSink?(["type": type, "payload": safePayload])
+    let event: [String: Any] = ["type": type, "payload": safePayload]
+    if let sink = eventSink {
+      sink(event)
+    } else {
+      pendingCallEvents.append(event)
+      NSLog("[ISMCall] buffered native event type=%@ (Dart EventChannel not listening yet)", type)
+    }
+  }
+
+  private func flushPendingCallEvents() {
+    guard let sink = eventSink, !pendingCallEvents.isEmpty else { return }
+    let queued = pendingCallEvents
+    pendingCallEvents.removeAll()
+    for event in queued {
+      sink(event)
+    }
   }
 
   /// Flutter's `StandardMessageCodec` only accepts a narrow set of types. VoIP JSON often includes
@@ -803,6 +840,18 @@ public class IsometrikFlutterCallPlugin: NSObject, FlutterPlugin, FlutterStreamH
   ) {
     let payloadData = Self.stringKeyedPayload(payload.dictionaryPayload)
     let pushReceivedMono = CFAbsoluteTimeGetCurrent()
+    #if DEBUG
+    // Full VoIP payload (debug builds only — it carries the rtcToken).
+    if let safe = Self.sanitizeForStandardMessageCodec(payloadData) as? [String: Any],
+      JSONSerialization.isValidJSONObject(safe),
+      let data = try? JSONSerialization.data(withJSONObject: safe, options: [.sortedKeys]),
+      let json = String(data: data, encoding: .utf8)
+    {
+      NSLog("[ISMCall] VoIP push payload=%@", json)
+    } else {
+      NSLog("[ISMCall] VoIP push payload keys=%@", Array(payloadData.keys).joined(separator: ","))
+    }
+    #endif
     let traceCallId =
       payloadData["callId"] as? String ?? payloadData["meetingId"] as? String ?? "?"
     let appStateLabel: String = {
@@ -854,7 +903,9 @@ public class IsometrikFlutterCallPlugin: NSObject, FlutterPlugin, FlutterStreamH
       execute: timeout
     )
 
-    let callerName: String = Self.resolvedVoipCallerDisplayName(from: payloadData)
+    // Group call → group name on CallKit (iOS draws "<App> Audio/Video" above it).
+    let callerName: String = Self.voipGroupTitle(from: payloadData)
+      ?? Self.resolvedVoipCallerDisplayName(from: payloadData)
 
     let explicitCallId: String? = {
       func nonEmpty(_ raw: String?) -> String? {

@@ -14,6 +14,12 @@ class IsometrikApiPaths {
   static const String updateUser = '/chat/user';
   static const String leaveMeetingPath = '/meetings/v1/leave';
 
+  /// GET: members of a meeting. PUT: add members to a meeting.
+  static const String meetingMembers = '/meetings/v1/members';
+
+  /// GET: users who can be added to a meeting.
+  static const String eligibleMeetingMembers = '/meetings/v1/eligible/members';
+
   // Auth
   static const String authenticate = '/streaming/v2/user/authenticate';
   static const String users = '/streaming/v2/users';

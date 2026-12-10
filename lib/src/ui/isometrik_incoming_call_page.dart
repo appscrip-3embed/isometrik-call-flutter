@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../models/models.dart';
 import '../sdk/isometrik_call_sdk.dart';
+import 'initials.dart';
 
 /// Full-screen ringing UI with Accept / Decline, for when the SDK has no
 /// system incoming screen ([IsometrikCallSdk.usesInAppIncomingUi], i.e. iOS
@@ -12,28 +13,47 @@ import '../sdk/isometrik_call_sdk.dart';
 /// Show it from `enableAutoCallHandling(onShowIncomingCall: ...)`. It closes
 /// itself when the call stops ringing (answered, declined, caller cancelled,
 /// timed out). Accept hands over to `onShowCallPage`, like a CallKit answer.
+///
+/// Laid out like the CallKit screen: [appIcon] + "[appName] Audio/Video" on
+/// top, then one title — the group name for a group call (never the caller),
+/// the caller's name for 1:1.
 class IsometrikIncomingCallPage extends StatefulWidget {
   const IsometrikIncomingCallPage({
     super.key,
     required this.sdk,
     required this.call,
+    this.appName,
+    this.appIcon,
   });
 
   final IsometrikCallSdk sdk;
   final IsometrikIncomingCall call;
 
+  /// Host app name for the top line ("`<appName> Audio`"). Without it the line
+  /// reads "Audio call" / "Video call".
+  final String? appName;
+
+  /// Small host app icon shown before the top line (drawn at 22×22, rounded).
+  final Widget? appIcon;
+
   static Future<void> show(
     BuildContext context, {
     required IsometrikCallSdk sdk,
     required IsometrikIncomingCall call,
+    String? appName,
+    Widget? appIcon,
     bool useRootNavigator = true,
   }) {
     return Navigator.of(context, rootNavigator: useRootNavigator).push<void>(
       PageRouteBuilder<void>(
         opaque: true,
         transitionDuration: const Duration(milliseconds: 220),
-        pageBuilder: (_, _, _) =>
-            IsometrikIncomingCallPage(sdk: sdk, call: call),
+        pageBuilder: (_, _, _) => IsometrikIncomingCallPage(
+          sdk: sdk,
+          call: call,
+          appName: appName,
+          appIcon: appIcon,
+        ),
         transitionsBuilder: (_, animation, _, child) =>
             FadeTransition(opacity: animation, child: child),
       ),
@@ -102,9 +122,12 @@ class _IsometrikIncomingCallPageState extends State<IsometrikIncomingCallPage> {
   @override
   Widget build(BuildContext context) {
     final call = widget.call;
-    final subtitle = call.isGroupCall
-        ? 'Incoming group ${call.hasVideo ? 'video' : 'audio'} call'
-        : 'Incoming ${call.hasVideo ? 'video' : 'audio'} call';
+    // Top line like CallKit: "<App> Audio" / "<App> Video". The title below
+    // is the group name for a group call, the caller for 1:1.
+    final appName = widget.appName?.trim() ?? '';
+    final kind = call.hasVideo ? 'Video' : 'Audio';
+    final topLine = appName.isEmpty ? '$kind call' : '$appName $kind';
+    final appIcon = widget.appIcon;
     return PopScope(
       // Back = decline, like swiping away a ringing call.
       canPop: _closed,
@@ -124,9 +147,35 @@ class _IsometrikIncomingCallPageState extends State<IsometrikIncomingCallPage> {
           child: SafeArea(
             child: Column(
               children: <Widget>[
-                const Spacer(flex: 2),
-                _Avatar(name: call.callerName, imageUrl: call.callerImageUrl),
-                const SizedBox(height: 24),
+                const SizedBox(height: 56),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 24),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: <Widget>[
+                      if (appIcon != null) ...<Widget>[
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(5),
+                          child: SizedBox.square(dimension: 22, child: appIcon),
+                        ),
+                        const SizedBox(width: 8),
+                      ],
+                      Flexible(
+                        child: Text(
+                          topLine,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: Colors.white70,
+                            fontSize: 18,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 8),
                 Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 24),
                   child: Text(
@@ -136,16 +185,13 @@ class _IsometrikIncomingCallPageState extends State<IsometrikIncomingCallPage> {
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
                       color: Colors.white,
-                      fontSize: 26,
-                      fontWeight: FontWeight.w600,
+                      fontSize: 34,
+                      fontWeight: FontWeight.w700,
                     ),
                   ),
                 ),
-                const SizedBox(height: 8),
-                Text(
-                  subtitle,
-                  style: const TextStyle(color: Colors.white70, fontSize: 16),
-                ),
+                const Spacer(flex: 2),
+                _Avatar(name: call.callerName, imageUrl: call.callerImageUrl),
                 const Spacer(flex: 3),
                 Padding(
                   padding: const EdgeInsets.fromLTRB(48, 0, 48, 40),
@@ -186,12 +232,9 @@ class _Avatar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final initial = name.trim().isEmpty
-        ? '?'
-        : name.trim().characters.first.toUpperCase();
     final fallback = Center(
       child: Text(
-        initial,
+        isometrikInitials(name),
         style: const TextStyle(
           color: Colors.white,
           fontSize: 44,

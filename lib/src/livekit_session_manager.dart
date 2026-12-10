@@ -25,10 +25,12 @@ class IsometrikLiveKitSessionManager {
     required String token,
     RoomOptions? roomOptions,
     FastConnectOptions? fastConnectOptions,
+
     /// When true, request camera during fast connect (video calls). Requires camera permission first.
     bool fastPublishCamera = false,
   }) async {
-    final effectiveRoomOptions = roomOptions ??
+    final effectiveRoomOptions =
+        roomOptions ??
         const RoomOptions(
           adaptiveStream: true,
           dynacast: true,
@@ -40,17 +42,14 @@ class IsometrikLiveKitSessionManager {
             ),
           ),
         );
-    final effectiveFast = fastConnectOptions ??
+    final effectiveFast =
+        fastConnectOptions ??
         FastConnectOptions(
           microphone: const TrackOption(enabled: true),
           camera: TrackOption(enabled: fastPublishCamera),
         );
     final room = Room(roomOptions: effectiveRoomOptions);
-    await room.connect(
-      url,
-      token,
-      fastConnectOptions: effectiveFast,
-    );
+    await room.connect(url, token, fastConnectOptions: effectiveFast);
     _room = room;
     return room;
   }

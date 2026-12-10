@@ -78,13 +78,9 @@ final class IsometrikFailure<T> extends IsometrikResult<T> {
 ///
 /// These return `null` when the result is a failure.
 extension IsometrikMeetingResultX on IsometrikResult<IsometrikMeeting> {
-  String? get meetingId => when(
-        success: (d) => d.meetingId,
-        failure: (_) => null,
-      );
+  String? get meetingId =>
+      when(success: (d) => d.meetingId, failure: (_) => null);
 
-  String? get rtcToken => when(
-        success: (d) => d.rtcToken,
-        failure: (_) => null,
-      );
+  String? get rtcToken =>
+      when(success: (d) => d.rtcToken, failure: (_) => null);
 }

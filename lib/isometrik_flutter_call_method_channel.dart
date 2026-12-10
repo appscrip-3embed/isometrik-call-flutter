@@ -88,6 +88,24 @@ class MethodChannelIsometrikFlutterCall extends IsometrikFlutterCallPlatform {
   }
 
   @override
+  Future<List<Map<Object?, Object?>>> getAudioRoutes() async {
+    final raw = await methodChannel.invokeMethod<List<Object?>>(
+      'getAudioRoutes',
+    );
+    return <Map<Object?, Object?>>[
+      for (final e in raw ?? const <Object?>[])
+        if (e is Map) Map<Object?, Object?>.from(e),
+    ];
+  }
+
+  @override
+  Future<void> setAudioRoute(String routeId) async {
+    await methodChannel.invokeMethod<void>('setAudioRoute', {
+      'routeId': routeId,
+    });
+  }
+
+  @override
   Future<bool> canMakeOutgoingCall() async {
     final r = await methodChannel.invokeMethod<bool>('canMakeOutgoingCall');
     return r ?? true;
@@ -214,8 +232,7 @@ class MethodChannelIsometrikFlutterCall extends IsometrikFlutterCallPlatform {
     }
     return rows
         .map(
-          (dynamic e) =>
-              Map<String, dynamic>.from(e as Map<dynamic, dynamic>),
+          (dynamic e) => Map<String, dynamic>.from(e as Map<dynamic, dynamic>),
         )
         .toList();
   }

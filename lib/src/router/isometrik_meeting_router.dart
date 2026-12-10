@@ -179,9 +179,9 @@ class IsometrikMeetingRouter {
         // Swift: `callDetails?.meetingId == meeting.meetingId` — also match in-call UI id
         // (`uiMeetingId`) so Flutter screens that only set `uiMeetingId` still react.
         final mid = meeting.meetingId;
-        final matches = mid != null &&
-            (context.callDetailsMeetingId == mid ||
-                context.uiMeetingId == mid);
+        final matches =
+            mid != null &&
+            (context.callDetailsMeetingId == mid || context.uiMeetingId == mid);
         if (matches) {
           return <IsometrikRoutedMeetingEvent>[
             IsometrikRoutedMemberLeftOrRejected(meeting: meeting),

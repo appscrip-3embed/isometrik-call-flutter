@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -143,6 +144,24 @@ class IsometrikCallSdk {
   IsometrikAuthRepository? _auth;
 
   StreamSubscription<IsometrikNativeCallEvent>? _nativeSub;
+
+  /// Call events that reached Dart before [enableAutoCallHandling] subscribed.
+  ///
+  /// `native.events` is a broadcast stream: the first listener (attached in
+  /// [initialize]) makes iOS replay events buffered while the app was
+  /// launching (killed-state PushKit / CallKit Accept). The auto handler
+  /// subscribes later, so without this list it would miss them.
+  final List<_EarlyCallEvent> _earlyCallEvents = <_EarlyCallEvent>[];
+
+  static const Set<String> _earlyCallEventTypes = <String>{
+    'incomingVoipPush',
+    'callAnswered',
+    'callEnded',
+    'providerReset',
+  };
+
+  /// Older early events are dropped (the call has rung out by then).
+  static const Duration _earlyCallEventMaxAge = Duration(seconds: 60);
 
   // ---------------------------------------------------------------------------
   // Auto call handling (mirrors Swift ISMCallManager global MQTT + CallKit)
@@ -406,20 +425,50 @@ class IsometrikCallSdk {
     return fallback;
   }
 
+  /// Not [_resolveCallType]: that returns `videoCall` for any video meeting
+  /// (group ones included) and `audioCall` for audio group calls.
   bool _isGroupCall({IsometrikMeeting? primary, IsometrikMeeting? secondary}) {
-    return _resolveCallType(primary: primary, secondary: secondary) ==
-        IsometrikLiveCallType.groupCall;
+    return (primary?.isGroupMeeting ?? false) ||
+        (secondary?.isGroupMeeting ?? false);
   }
 
+  /// Incoming title: the person calling for 1:1, the **group name** for a
+  /// group call (the caller goes in [IsometrikIncomingCall.initiatorName]).
   String _resolveIncomingCallerName({required IsometrikMeeting meeting}) {
-    final baseName = _resolvePeerName(primary: meeting, fallback: 'Unknown');
     if (_isGroupCall(primary: meeting)) {
-      if (baseName.isNotEmpty && baseName != 'Unknown') {
-        return '$baseName (Group)';
-      }
-      return 'Group call';
+      return meeting.groupTitle ?? 'Group call';
     }
-    return baseName;
+    return _resolvePeerName(primary: meeting, fallback: 'Unknown');
+  }
+
+  /// Incoming photo: the caller's for 1:1, the group's for a group call.
+  String? _resolveIncomingImageUrl({
+    IsometrikMeeting? primary,
+    IsometrikMeeting? secondary,
+  }) {
+    final isGroup = _isGroupCall(primary: primary, secondary: secondary);
+    final value = _firstNonEmpty(<String?>[
+      if (isGroup) ...<String?>[
+        primary?.meetingImageUrl,
+        secondary?.meetingImageUrl,
+      ] else ...<String?>[
+        primary?.initiatorImageUrl,
+        secondary?.initiatorImageUrl,
+      ],
+    ]);
+    return value.isEmpty ? null : value;
+  }
+
+  /// First non-empty `members` list (accept responses can omit it).
+  List<IsometrikCallMember> _resolveMembers({
+    IsometrikMeeting? primary,
+    IsometrikMeeting? secondary,
+  }) {
+    for (final m in <IsometrikMeeting?>[primary, secondary]) {
+      final list = m?.members;
+      if (list != null && list.isNotEmpty) return list;
+    }
+    return const <IsometrikCallMember>[];
   }
 
   bool _meetingHasDisplayName(IsometrikMeeting m) {
@@ -602,6 +651,10 @@ class IsometrikCallSdk {
   void _attachNativeListeners() {
     _nativeSub?.cancel();
     _nativeSub = native.events.listen((IsometrikNativeCallEvent e) async {
+      if (_autoNativeSub == null && _earlyCallEventTypes.contains(e.type)) {
+        _earlyCallEvents.add(_EarlyCallEvent(e, DateTime.now()));
+        return;
+      }
       if (e.type == 'voipTokenUpdated') {
         if (_skipIosCallKit) return;
         final token = e.payload['token'] as String?;
@@ -957,6 +1010,31 @@ class IsometrikCallSdk {
     }
     return r;
   }
+
+  /// Everyone invited to [meetingId], with join / leave state.
+  Future<IsometrikResult<IsometrikMeetingMembersList>> fetchMeetingMembers({
+    required String meetingId,
+  }) => meetings.getMeetingMembers(meetingId: meetingId);
+
+  /// Users who can still be added to [meetingId] (search with [searchTag]).
+  Future<IsometrikResult<List<IsometrikEligibleMember>>>
+  fetchEligibleMeetingMembers({
+    required String meetingId,
+    String? searchTag,
+    int skip = 0,
+    int limit = 20,
+  }) => meetings.getEligibleMembers(
+    meetingId: meetingId,
+    searchTag: searchTag,
+    skip: skip,
+    limit: limit,
+  );
+
+  /// Adds [memberIds] to a running meeting; the backend rings them.
+  Future<IsometrikResult<Null>> addMeetingMembers({
+    required String meetingId,
+    required List<String> memberIds,
+  }) => meetings.addMeetingMembers(meetingId: meetingId, memberIds: memberIds);
 
   /// Mirrors `rejectCall`.
   Future<IsometrikResult<IsometrikMeeting>> rejectCall({
@@ -1319,6 +1397,7 @@ class IsometrikCallSdk {
     detachMeetingRouter();
     meetingRouterContext.reset();
     await disconnectMqtt();
+    _earlyCallEvents.clear();
     final t = pushKitTokenStore.lastSyncedToken ?? pushKitTokenStore.newToken;
     if (t != null && t.isNotEmpty) {
       await _meetings?.updatePushRegistryApnsToken(
@@ -1375,6 +1454,21 @@ class IsometrikCallSdk {
 
     _autoNativeSub?.cancel();
     _autoNativeSub = native.events.listen(_handleAutoNativeEvent);
+    unawaited(_drainEarlyCallEvents());
+  }
+
+  /// Replays [_earlyCallEvents] in arrival order (killed-state Accept).
+  Future<void> _drainEarlyCallEvents() async {
+    final now = DateTime.now();
+    final queued = _earlyCallEvents
+        .where((q) => now.difference(q.receivedAt) <= _earlyCallEventMaxAge)
+        .map((q) => q.event)
+        .toList();
+    _earlyCallEvents.clear();
+    for (final e in queued) {
+      debugPrint('IsometrikCallSdk: replaying early native event ${e.type}');
+      await _handleAutoNativeEvent(e);
+    }
   }
 
   /// Disable automatic call handling; host app resumes manual control.
@@ -1527,12 +1621,15 @@ class IsometrikCallSdk {
   // ---------------------------------------------------------------------------
 
   void _presentInAppIncoming(IsometrikMeeting meeting, String mid) {
+    final isGroup = _isGroupCall(primary: meeting);
+    final initiator = _resolvePeerName(primary: meeting, fallback: '');
     final call = IsometrikIncomingCall(
       meetingId: mid,
       callerName: _resolveIncomingCallerName(meeting: meeting),
-      callerImageUrl: meeting.initiatorImageUrl,
+      callerImageUrl: _resolveIncomingImageUrl(primary: meeting),
       hasVideo: meeting.indicatesVideoCall,
-      isGroupCall: _isGroupCall(primary: meeting),
+      isGroupCall: isGroup,
+      initiatorName: isGroup && initiator.isNotEmpty ? initiator : null,
     );
     inAppIncomingCall.value = call;
     // CallKit's no-answer hangup is off in this mode; time out in Dart.
@@ -1619,6 +1716,11 @@ class IsometrikCallSdk {
       final meeting = _meetingFromIncomingVoipNativeEvent(e);
       if (meeting == null) {
         return;
+      }
+      final rawPush = e.payload['payload'];
+      if (kDebugMode) {
+        // Full VoIP payload (debug only — it carries the rtcToken).
+        debugPrint('IsometrikCallSdk: VoIP push payload=${_jsonForLog(rawPush)}');
       }
       // Native PushKit already called `reportNewIncomingCall` when `nativeCallKitReported`
       // is true — never report again from Dart or the user sees two CallKit screens.
@@ -1729,11 +1831,17 @@ class IsometrikCallSdk {
           );
           final hasVideoForUi =
               resolvedCallType != IsometrikLiveCallType.audioCall;
-          var peerName = _resolvePeerName(primary: data, secondary: pending);
+          final isGroup = _isGroupCall(primary: data, secondary: pending);
+          // Group: header shows the group name, as on the caller's screen.
+          var peerName = isGroup
+              ? (data.groupTitle ?? pending?.groupTitle ?? '')
+              : _resolvePeerName(primary: data, secondary: pending);
           if (peerName.isEmpty || peerName == 'Unknown') {
             final fromNative = (e.payload['callerName'] as String?)?.trim();
             if (fromNative != null && fromNative.isNotEmpty) {
               peerName = fromNative;
+            } else if (isGroup) {
+              peerName = 'Group call';
             }
           }
 
@@ -1747,10 +1855,12 @@ class IsometrikCallSdk {
             isOutgoing: false,
             hasVideo: hasVideoForUi,
             rtcToken: resolvedRtcToken,
-            peerImageUrl: _firstNonEmpty(<String?>[
-              data.initiatorImageUrl,
-              pending?.initiatorImageUrl,
-            ]),
+            peerImageUrl: _resolveIncomingImageUrl(
+              primary: data,
+              secondary: pending,
+            ),
+            isGroupCall: isGroup,
+            members: _resolveMembers(primary: data, secondary: pending),
             initialStatus: IsometrikCallStatus.connecting,
             preflightPermissionsOnInit: _triggerPermissionsOnIncomingAccept,
           );
@@ -2034,5 +2144,20 @@ class IsometrikCallSdk {
     _meetingRouter = null;
     await mqtt.dispose();
     _http?.close();
+  }
+}
+
+class _EarlyCallEvent {
+  _EarlyCallEvent(this.event, this.receivedAt);
+
+  final IsometrikNativeCallEvent event;
+  final DateTime receivedAt;
+}
+
+String _jsonForLog(Object? value) {
+  try {
+    return jsonEncode(value);
+  } catch (_) {
+    return value.toString();
   }
 }

@@ -319,6 +319,42 @@ starts the service, then publishes; the service stops when sharing or the call e
 
 Tapping share opens the system broadcast picker; LiveKit publishes once it starts.
 
+## 7.2 Audio output (speaker / AirPods / headset)
+
+With only the phone's speaker and earpiece available, the audio button toggles
+the speaker. When AirPods, another Bluetooth headset, wired headphones or car
+audio is connected, the button shows that device's icon and opens a WhatsApp-style
+picker (Speaker, AirPods, …). The earpiece is listed on audio calls only. Turn
+the picker off with `IsometrikCallPageConfig(showAudioRoutePicker: false)`.
+
+Custom UIs: `controller.audioRoutes`, `selectedAudioRoute`,
+`hasExternalAudioDevice`, `selectAudioRoute(route)`, `refreshAudioRoutes()`.
+Routes update live as devices connect or disconnect.
+
+**Android** — Bluetooth headsets on Android 12+ need `BLUETOOTH_CONNECT`
+(declared in the host manifest and granted at runtime). Without it only the
+speaker, earpiece and wired headsets are offered.
+
+## 7.3 Adding people to a call
+
+Adding people is **off by default**. Turn it on per app with
+`IsometrikCallPageConfig(allowAddParticipants: true)`.
+
+When on, the top-right button opens **Add people** on a 1:1 call, and the
+**participants sheet** on a group call (connected / not connected) gets an
+"Add people" row. Once people are added, a 1:1 call switches to the group
+layout and the header reads "Asha & Ravi". When off, 1:1 calls have no
+top-right button and group calls still show the participants sheet, view only.
+
+| Endpoint | SDK | Controller |
+| --- | --- | --- |
+| `GET /meetings/v1/members?meetingId=` | `sdk.fetchMeetingMembers` | `fetchMeetingMembers()` → `meetingMembers` |
+| `GET /meetings/v1/eligible/members?meetingId=&searchTag=&skip=&limit=` | `sdk.fetchEligibleMeetingMembers` | `fetchEligibleMembers()` |
+| `PUT /meetings/v1/members` `{members, meetingId}` | `sdk.addMeetingMembers` | `addMembers(people)` |
+
+`controller.isMultiParty` is true for group calls, after people are added, or
+when more than one remote participant is in the room.
+
 ---
 
 ## 8. Checklist

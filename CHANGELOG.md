@@ -1,5 +1,15 @@
 ## Unreleased
 
+* WhatsApp-style call controls: one frosted pill with round buttons
+  (screen share · audio · camera · mic · end).
+* Audio output picker: with AirPods / Bluetooth / wired / car audio connected,
+  the audio button lists outputs to switch between (iOS and Android). New
+  native methods `getAudioRoutes` / `setAudioRoute` and an `audioRoutesChanged`
+  event. Config: `showAudioRoutePicker`.
+* Add people mid-call: top-right button opens "Add people" (1:1) or the
+  participants sheet with Connected / Not connected lists (group). New APIs:
+  `fetchMeetingMembers`, `fetchEligibleMeetingMembers`, `addMeetingMembers`.
+  Off by default — enable with `IsometrikCallPageConfig(allowAddParticipants: true)`.
 * Camera off now shows an avatar + name tile (theme-aware, with a speaking
   indicator) instead of a frozen last frame. Muted camera tracks are no
   longer rendered. New `IsometrikCallPageConfig`: `localDisplayName`,

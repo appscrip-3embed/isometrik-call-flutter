@@ -3,11 +3,19 @@ import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:ui';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:livekit_client/livekit_client.dart';
 
+import '../api/isometrik_api_error.dart';
 import '../models/models.dart';
+import 'initials.dart';
 import 'isometrik_call_controller.dart';
+
+part 'add_people_sheet.dart';
+part 'audio_route_menu.dart';
+part 'call_controls_bar.dart';
+part 'participants_sheet.dart';
 
 const Size _kMinimizedWindowSize = Size(124, 176);
 
@@ -41,6 +49,10 @@ class IsometrikCallPageConfig {
     this.unblurButtonText = 'Unblur',
     this.unblurButtonBackgroundColor,
     this.unblurButtonForegroundColor,
+    this.participantResolver,
+    this.resolveImageUrl,
+    this.allowAddParticipants = false,
+    this.showAudioRoutePicker = true,
   });
 
   final Color backgroundColor;
@@ -128,6 +140,37 @@ class IsometrikCallPageConfig {
 
   /// Optional foreground color for the unblur button text/icon.
   final Color? unblurButtonForegroundColor;
+
+  /// Name / photo for a remote participant, looked up by their user id (the
+  /// LiveKit participant identity). Return null to fall back to the meeting
+  /// `members` payload, then to the LiveKit display name.
+  final IsometrikParticipantProfile? Function(String userId)?
+  participantResolver;
+
+  /// Turns a raw image value (e.g. a storage object key from the meeting
+  /// payload) into a loadable URL. Return null when there is no image.
+  final String? Function(String raw)? resolveImageUrl;
+
+  /// Let users add people mid-call. Off by default — opt in per app.
+  ///
+  /// When on, the top-right button opens "Add people" on a 1:1 call, and the
+  /// participants sheet on a group call shows an "Add people" row. When off,
+  /// 1:1 calls have no top-right button and group calls still get the
+  /// participants sheet (view only).
+  final bool allowAddParticipants;
+
+  /// When AirPods / a headset / car audio is connected, the audio button
+  /// opens an output picker instead of toggling the speaker.
+  final bool showAudioRoutePicker;
+}
+
+/// A remote participant's display name and photo, as given by
+/// [IsometrikCallPageConfig.participantResolver].
+class IsometrikParticipantProfile {
+  const IsometrikParticipantProfile({required this.name, this.imageUrl});
+
+  final String name;
+  final String? imageUrl;
 }
 
 /// Default in-call screen provided by the SDK.
@@ -242,6 +285,7 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
   Size? _lastPipCanvasSize;
   _PipCorner _pipCorner = _PipCorner.bottomRight;
   bool _incomingBlurRevealed = false;
+  final GlobalKey _audioButtonKey = GlobalKey();
 
   static const Size _pipSize = Size(122, 178);
   static const EdgeInsets _pipEdgePadding = EdgeInsets.fromLTRB(
@@ -253,6 +297,25 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
 
   IsometrikCallController get _ctrl => widget.controller;
   IsometrikCallPageConfig get _cfg => widget.config;
+
+  /// 1:1 with a single remote: label that tile with the host-provided peer.
+  /// Never in a group call — there [IsometrikCallController.peerName] is the
+  /// group, not the person on the tile.
+  bool _usesPeerForSingleRemote(int remoteCount) =>
+      !_ctrl.isMultiParty &&
+      remoteCount <= 1 &&
+      _ctrl.peerName.trim().isNotEmpty;
+
+  IsometrikParticipantProfile _profileFor(
+    RemoteParticipant participant,
+    int fallbackIndex,
+  ) => _resolveRemoteParticipant(
+    participant,
+    ctrl: _ctrl,
+    cfg: _cfg,
+    fallbackIndex: fallbackIndex,
+  );
+
   bool get _isIncomingBlurEnabled => _ctrl.shouldBlurIncomingCallByDefault;
   bool get _showIncomingBlur =>
       _isIncomingBlurEnabled && !_incomingBlurRevealed;
@@ -603,6 +666,17 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
                 onTap: () => unawaited(_minimizeCallView()),
               ),
             ),
+            if ((_cfg.allowAddParticipants || _ctrl.isMultiParty) && !isEnded)
+              Positioned(
+                top: topInset + 14,
+                right: 14,
+                child: _TopOverlayIconButton(
+                  icon: _ctrl.isMultiParty
+                      ? Icons.group_rounded
+                      : Icons.person_add_alt_1_rounded,
+                  onTap: _openParticipants,
+                ),
+              ),
             if (permissionBlocked)
               Positioned(
                 top: 122,
@@ -728,6 +802,7 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
                 children: <Widget>[
                   _cfg.avatarBuilder?.call(context, _ctrl) ??
                       _buildDefaultAvatar(),
+                  if (_ctrl.isMultiParty) _buildAudioParticipants(),
                   // if (_cfg.showMeetingIdDebug) ...<Widget>[
                   //   const SizedBox(height: 14),
                   //   Text(
@@ -752,18 +827,19 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
         : _firstVideoTrack(room.localParticipant);
     final remoteParticipants =
         room?.remoteParticipants.values.toList() ?? <RemoteParticipant>[];
-    final isOneToOne = remoteParticipants.length <= 1;
-    // 1:1 uses the name and photo the host app passed in. Group calls only
-    // have a LiveKit display name — there is no per-participant photo.
+    // 1:1 uses the name and photo the host app passed in. In a group call
+    // those describe the group, so each tile resolves its own participant.
+    final usePeerForTile = _usesPeerForSingleRemote(remoteParticipants.length);
     _ParticipantVideoTileData remoteTileFor(int i) {
       final participant = remoteParticipants[i];
-      final displayName = isOneToOne && _ctrl.peerName.trim().isNotEmpty
-          ? _ctrl.peerName
-          : _MinimizedCallWindowState._displayNameForParticipant(
-              participant,
-              fallbackIndex: i + 1,
-            );
-      final imageUrl = isOneToOne ? _ctrl.peerImageUrl : null;
+      final profile = usePeerForTile
+          ? IsometrikParticipantProfile(
+              name: _ctrl.peerName,
+              imageUrl: _ctrl.peerImageUrl,
+            )
+          : _profileFor(participant, i + 1);
+      final displayName = profile.name;
+      final imageUrl = profile.imageUrl;
       return _ParticipantVideoTileData(
         label: participant.identity,
         track: _firstVideoTrack(participant),
@@ -1134,6 +1210,55 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
     );
   }
 
+  /// Audio group call: who has joined, as photo / initials + name,
+  /// under the group avatar. Empty until someone joins.
+  Widget _buildAudioParticipants() {
+    final remotes =
+        _ctrl.liveKit.currentRoom?.remoteParticipants.values.toList() ??
+        <RemoteParticipant>[];
+    if (remotes.isEmpty) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.only(top: 40),
+      child: Wrap(
+        alignment: WrapAlignment.center,
+        spacing: 16,
+        runSpacing: 16,
+        children: <Widget>[
+          for (var i = 0; i < remotes.length; i++)
+            Builder(
+              builder: (BuildContext context) {
+                final profile = _profileFor(remotes[i], i + 1);
+                return SizedBox(
+                  width: 64,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      _ProfileAvatar(
+                        name: profile.name,
+                        imageUrl: profile.imageUrl,
+                        size: 52,
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        profile.name,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(
+                          color: Colors.white70,
+                          fontSize: 12,
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              },
+            ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildDefaultAvatar() {
     // Pulsing ring animation for calling/ringing states.
     final showPulse =
@@ -1296,6 +1421,37 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
     );
   }
 
+  /// Group / grown call → who's on the call; 1:1 → straight to "Add people".
+  void _openParticipants() {
+    if (_ctrl.isMultiParty) {
+      unawaited(
+        _showParticipantsSheet(context: context, ctrl: _ctrl, cfg: _cfg),
+      );
+    } else if (_cfg.allowAddParticipants) {
+      unawaited(_showAddPeopleSheet(context: context, ctrl: _ctrl, cfg: _cfg));
+    }
+  }
+
+  /// Audio button: output picker when AirPods / headset is connected,
+  /// otherwise a plain speaker toggle.
+  Future<void> _onAudioButtonTap() async {
+    if (_cfg.showAudioRoutePicker && _ctrl.hasExternalAudioDevice) {
+      final picked = await _showAudioRouteMenu(
+        context: context,
+        anchorKey: _audioButtonKey,
+        routes: _ctrl.audioRoutes,
+        isVideoCall: _ctrl.hasVideo,
+      );
+      if (picked == null || !mounted) return;
+      _runAction(
+        () => _ctrl.selectAudioRoute(picked),
+        label: 'select_audio_route',
+      );
+      return;
+    }
+    _runAction(_ctrl.toggleSpeaker, label: 'toggle_speaker');
+  }
+
   Widget _buildModernControls(bool isEnded, bool permissionBlocked) {
     final isDisabled = isEnded || permissionBlocked;
     final canToggleVideo = _ctrl.hasVideo;
@@ -1304,14 +1460,43 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
         _ctrl.isScreenShareBusy ||
         _ctrl.status != IsometrikCallStatus.connected ||
         _ctrl.liveKit.currentRoom == null;
+
+    // With AirPods etc. the icon shows the active output; highlighted when
+    // audio isn't on the earpiece.
+    final route = _ctrl.selectedAudioRoute;
+    final showRoute = _cfg.showAudioRoutePicker && _ctrl.hasExternalAudioDevice;
+    final audioIcon = showRoute && route != null
+        ? _audioRouteIcon(route.type)
+        : Icons.volume_up_rounded;
+    final audioActive = showRoute && route != null
+        ? route.type != IsometrikAudioRouteType.receiver
+        : _ctrl.isSpeaker;
+
     return _CallControlBar(
       items: <_CallControlItem>[
+        if (_cfg.showScreenShareButton && _ctrl.isScreenShareSupported)
+          _CallControlItem(
+            icon: _ctrl.isScreenSharing
+                ? Icons.stop_screen_share_rounded
+                : Icons.screen_share_rounded,
+            isActive: _ctrl.isScreenSharing,
+            isDisabled: shareDisabled,
+            onTap: shareDisabled ? null : _toggleScreenShare,
+            semanticLabel: 'Share screen',
+          ),
         _CallControlItem(
-          icon: canToggleVideo
-              ? (_ctrl.isLocalVideoEnabled
-                    ? Icons.videocam
-                    : Icons.videocam_off)
-              : Icons.videocam_outlined,
+          buttonKey: _audioButtonKey,
+          icon: audioIcon,
+          isActive: audioActive,
+          isDisabled: isDisabled,
+          onTap: isDisabled ? null : () => unawaited(_onAudioButtonTap()),
+          semanticLabel: 'Audio output',
+        ),
+        _CallControlItem(
+          icon: canToggleVideo && !_ctrl.isLocalVideoEnabled
+              ? Icons.videocam_off_rounded
+              : Icons.videocam_rounded,
+          isActive: canToggleVideo && _ctrl.isLocalVideoEnabled,
           isDisabled: isDisabled,
           onTap: isDisabled
               ? null
@@ -1328,34 +1513,18 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
                     );
                   }
                 },
+          semanticLabel: 'Camera',
         ),
         _CallControlItem(
-          icon: _ctrl.isSpeaker
-              ? Icons.volume_up_rounded
-              : Icons.volume_down_rounded,
-          isActive: _ctrl.isSpeaker,
-          isDisabled: isDisabled,
-          onTap: isDisabled
-              ? null
-              : () => _runAction(_ctrl.toggleSpeaker, label: 'toggle_speaker'),
-        ),
-        _CallControlItem(
-          icon: _ctrl.isMuted ? Icons.mic_off_rounded : Icons.mic_rounded,
+          // WhatsApp: always the slashed mic; filled white while muted.
+          icon: Icons.mic_off_rounded,
           isActive: _ctrl.isMuted,
           isDisabled: isDisabled,
           onTap: isDisabled
               ? null
               : () => _runAction(_ctrl.toggleMute, label: 'toggle_mute'),
+          semanticLabel: _ctrl.isMuted ? 'Unmute' : 'Mute',
         ),
-        if (_cfg.showScreenShareButton && _ctrl.isScreenShareSupported)
-          _CallControlItem(
-            icon: _ctrl.isScreenSharing
-                ? Icons.stop_screen_share_rounded
-                : Icons.screen_share_rounded,
-            isActive: _ctrl.isScreenSharing,
-            isDisabled: shareDisabled,
-            onTap: shareDisabled ? null : _toggleScreenShare,
-          ),
         _CallControlItem(
           icon: Icons.call_end_rounded,
           isDanger: true,
@@ -1363,6 +1532,7 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
           onTap: isEnded
               ? null
               : () => _runAction(_ctrl.endCall, label: 'end_call'),
+          semanticLabel: 'End call',
         ),
       ],
     );
@@ -1414,11 +1584,8 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
   String _presenterName(RemoteParticipant participant) {
     final remotes = _ctrl.liveKit.currentRoom?.remoteParticipants.length ?? 0;
     // 1:1 — the host app already gave us a friendly peer name.
-    if (remotes <= 1 && _ctrl.peerName.trim().isNotEmpty) return _ctrl.peerName;
-    return _MinimizedCallWindowState._displayNameForParticipant(
-      participant,
-      fallbackIndex: 1,
-    );
+    if (_usesPeerForSingleRemote(remotes)) return _ctrl.peerName;
+    return _profileFor(participant, 1).name;
   }
 
   /// Remote participant is presenting: shared screen fills the view (contain,
@@ -1547,30 +1714,33 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
     final subtitleText = _topSubtitle(showVideoLayout: showVideoLayout);
     final chipText = _statusChipText(showVideoLayout: showVideoLayout);
 
-    // ── Build participant name line for group calls ──────────────────────────
+    // Group: the group name on top (same on every device), and the people
+    // who have joined underneath. Never raw user ids.
     final room = _ctrl.liveKit.currentRoom;
-    final remoteParticipants = room?.remoteParticipants.values.toList() ?? [];
-    final isGroupCall = remoteParticipants.length > 1;
-
-    // Collect names: show up to 3, then "+N more"
-    String headerName;
-    if (isGroupCall) {
-      final names = remoteParticipants
-          .map((p) => p.identity.isNotEmpty ? p.identity : 'Unknown')
-          .toList();
-      if (names.length <= 3) {
-        headerName = names.join(', ');
-      } else {
-        final visible = names.take(3).join(', ');
-        headerName = '$visible +${names.length - 3} more';
-      }
-    } else {
+    final remoteParticipants =
+        room?.remoteParticipants.values.toList() ?? <RemoteParticipant>[];
+    final isGroupCall = _ctrl.isMultiParty;
+    final participantNames = isGroupCall
+        ? _participantSummary(<String>[
+            for (var i = 0; i < remoteParticipants.length; i++)
+              _profileFor(remoteParticipants[i], i + 1).name,
+          ])
+        : '';
+    final peerName = _ctrl.peerName.trim();
+    // A 1:1 call that had people added: "Asha & Ravi", like WhatsApp.
+    final grownFromOneToOne = isGroupCall && !_ctrl.isGroupCall;
+    final String headerName;
+    if (grownFromOneToOne) {
+      headerName = _joinNames(_grownCallNames(remoteParticipants));
+    } else if (!isGroupCall || peerName.isNotEmpty) {
       headerName = _ctrl.peerName;
+    } else {
+      headerName = participantNames;
     }
-    headerName = headerName.length > 26
-        ? '${headerName.substring(0, 26)}…'
-        : headerName;
-    // ─────────────────────────────────────────────────────────────────────────
+    final showParticipantLine =
+        !grownFromOneToOne &&
+        participantNames.isNotEmpty &&
+        participantNames != headerName;
 
     return Column(
       children: <Widget>[
@@ -1586,6 +1756,19 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
             fontSize: 15,
           ),
         ),
+        if (showParticipantLine) ...<Widget>[
+          const SizedBox(height: 2),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 24),
+            child: Text(
+              participantNames,
+              textAlign: TextAlign.center,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(color: Colors.white60, fontSize: 12),
+            ),
+          ),
+        ],
         const SizedBox(height: 4),
         if (subtitleText.isNotEmpty)
           Text(
@@ -1626,6 +1809,39 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
         if (showVideoLayout) const SizedBox(height: 4),
       ],
     );
+  }
+
+  /// Everyone on a 1:1 call that had people added, without yourself:
+  /// the meeting members once loaded, else the peer plus who has joined.
+  List<String> _grownCallNames(List<RemoteParticipant> remotes) {
+    final selfId = _ctrl.localUserId?.trim() ?? '';
+    final names = <String>[
+      for (final m in _ctrl.meetingMembers)
+        if (m.userId != selfId && !m.hasLeft) _memberDisplayName(m),
+    ];
+    if (names.isNotEmpty) return names;
+    final peer = _ctrl.peerName.trim();
+    return <String>{
+      if (peer.isNotEmpty) peer,
+      for (var i = 0; i < remotes.length; i++)
+        _profileFor(remotes[i], i + 1).name,
+    }.toList();
+  }
+
+  /// "Asha & Ravi", "Asha, Ravi & Meena", "Asha, Ravi, Meena +2".
+  static String _joinNames(List<String> names) {
+    if (names.isEmpty) return '';
+    if (names.length == 1) return names.first;
+    if (names.length <= 3) {
+      return '${names.sublist(0, names.length - 1).join(', ')} & ${names.last}';
+    }
+    return _participantSummary(names);
+  }
+
+  /// "Asha, Ravi, Meena +2" — first three names, then a count.
+  static String _participantSummary(List<String> names) {
+    if (names.length <= 3) return names.join(', ');
+    return '${names.take(3).join(', ')} +${names.length - 3}';
   }
 
   String _durationLine() {
@@ -1743,7 +1959,7 @@ class _CameraOffTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final diameter = compact ? 56.0 : 104.0;
     final name = identity.name.trim();
-    final initial = name.isEmpty ? '?' : name.characters.first.toUpperCase();
+    final initial = isometrikInitials(name);
     final initialAvatar = ColoredBox(
       color: style.accent.withValues(alpha: style.dark ? 0.35 : 0.2),
       child: Center(
@@ -1992,7 +2208,10 @@ class _IsometrikMinimizedCallOverlay {
                 },
                 child: Material(
                   color: Colors.transparent,
-                  child: _MinimizedCallWindow(controller: controller),
+                  child: _MinimizedCallWindow(
+                    controller: controller,
+                    config: config,
+                  ),
                 ),
               ),
             );
@@ -2087,9 +2306,10 @@ class _IsometrikCallViewRegistry {
 }
 
 class _MinimizedCallWindow extends StatefulWidget {
-  const _MinimizedCallWindow({required this.controller});
+  const _MinimizedCallWindow({required this.controller, required this.config});
 
   final IsometrikCallController controller;
+  final IsometrikCallPageConfig config;
 
   @override
   State<_MinimizedCallWindow> createState() => _MinimizedCallWindowState();
@@ -2151,12 +2371,27 @@ class _MinimizedCallWindowState extends State<_MinimizedCallWindow>
             : _firstParticipantTrack(
                 remoteParticipants.first.videoTrackPublications,
               ));
-    final remoteNames = <String>[
+    final remoteProfiles = <IsometrikParticipantProfile>[
       for (var i = 0; i < remoteParticipants.length; i++)
-        _displayNameForParticipant(remoteParticipants[i], fallbackIndex: i + 1),
+        _resolveRemoteParticipant(
+          remoteParticipants[i],
+          ctrl: controller,
+          cfg: widget.config,
+          fallbackIndex: i + 1,
+        ),
     ];
-    final remoteCount = remoteNames.length;
+    final remoteCount = remoteProfiles.length;
     final isOneToOneMini = remoteCount <= 1;
+    // Peer name/photo describe the group in a group call — use the
+    // participant once one has joined.
+    final singleRemote = controller.isMultiParty && remoteCount == 1
+        ? remoteProfiles.first
+        : IsometrikParticipantProfile(
+            name: remoteCount == 0 || controller.peerName.trim().isNotEmpty
+                ? controller.peerName
+                : remoteProfiles.first.name,
+            imageUrl: controller.peerImageUrl,
+          );
 
     return Container(
       width: _kMinimizedWindowSize.width,
@@ -2179,15 +2414,14 @@ class _MinimizedCallWindowState extends State<_MinimizedCallWindow>
           padding: isOneToOneMini ? EdgeInsets.zero : const EdgeInsets.all(6),
           child: switch (remoteCount) {
             0 || 1 => _buildOneToOneLayout(
-              remoteName: remoteCount == 0
-                  ? controller.peerName
-                  : remoteNames.first,
+              remoteName: singleRemote.name,
+              remoteImageUrl: singleRemote.imageUrl,
               remoteTrack: primaryRemoteTrack,
               localTrack: localTrack,
               selfInitial: selfInitial,
             ),
             _ => _buildGridRemoteLayout(
-              remoteNames,
+              remoteProfiles,
               localTrack: localTrack,
               selfInitial: selfInitial,
             ),
@@ -2200,6 +2434,7 @@ class _MinimizedCallWindowState extends State<_MinimizedCallWindow>
   /// One-to-one minimized view: full remote feed + small self camera overlay.
   Widget _buildOneToOneLayout({
     required String remoteName,
+    required String? remoteImageUrl,
     required VideoTrack? remoteTrack,
     required VideoTrack? localTrack,
     required String selfInitial,
@@ -2213,7 +2448,7 @@ class _MinimizedCallWindowState extends State<_MinimizedCallWindow>
                 ? VideoTrackRenderer(remoteTrack, fit: VideoViewFit.cover)
                 : _MiniProfileTile(
                     name: remoteName,
-                    imageUrl: widget.controller.peerImageUrl,
+                    imageUrl: remoteImageUrl,
                     emphasize: true,
                   ),
           ),
@@ -2246,11 +2481,11 @@ class _MinimizedCallWindowState extends State<_MinimizedCallWindow>
 
   /// More than two remotes: compact 2-column grid + small self camera preview.
   Widget _buildGridRemoteLayout(
-    List<String> remoteNames, {
+    List<IsometrikParticipantProfile> remotes, {
     required VideoTrack? localTrack,
     required String selfInitial,
   }) {
-    final totalRemote = remoteNames.length;
+    final totalRemote = remotes.length;
     final visibleCount = math.min(totalRemote, 4);
     final hiddenCount = math.max(0, totalRemote - visibleCount);
 
@@ -2272,7 +2507,8 @@ class _MinimizedCallWindowState extends State<_MinimizedCallWindow>
                 final isOverflowCell =
                     index == visibleCount - 1 && hiddenCount > 0;
                 return _MiniProfileTile(
-                  name: remoteNames[index],
+                  name: remotes[index].name,
+                  imageUrl: remotes[index].imageUrl,
                   compact: true,
                   extraCount: isOverflowCell ? hiddenCount : 0,
                 );
@@ -2390,7 +2626,7 @@ class _MinimizedCallWindowState extends State<_MinimizedCallWindow>
 
   static String _resolveSelfInitial(LocalParticipant? participant) {
     final name = _resolveSelfName(participant);
-    return name.isEmpty ? 'U' : _MiniProfileTile._initials(name);
+    return name.isEmpty ? 'U' : isometrikInitials(name);
   }
 
   static String _resolveSelfName(LocalParticipant? participant) {
@@ -2411,6 +2647,78 @@ class _MinimizedCallWindowState extends State<_MinimizedCallWindow>
     }
     return '';
   }
+}
+
+/// Name + photo for a remote participant, by LiveKit identity (user id).
+///
+/// Order: host [IsometrikCallPageConfig.participantResolver] → the meeting
+/// `members` entry with that id → the LiveKit display name ("User N" when it
+/// only has ids). Photos go through [IsometrikCallPageConfig.resolveImageUrl].
+///
+/// **Reuse:** every remote tile, the header, the presenter label and the
+/// minimized window — so they always agree.
+IsometrikParticipantProfile _resolveRemoteParticipant(
+  RemoteParticipant participant, {
+  required IsometrikCallController ctrl,
+  required IsometrikCallPageConfig cfg,
+  required int fallbackIndex,
+}) {
+  final ids = _identityCandidates(participant.identity);
+
+  IsometrikParticipantProfile? fromHost;
+  final resolver = cfg.participantResolver;
+  if (resolver != null) {
+    for (final id in ids) {
+      fromHost = resolver(id);
+      if (fromHost != null) break;
+    }
+  }
+
+  IsometrikCallMember? member;
+  for (final m in ctrl.allMembers) {
+    final mid = m.memberId?.trim() ?? '';
+    final ident = m.memberIdentifier?.trim() ?? '';
+    if ((mid.isNotEmpty && ids.contains(mid)) ||
+        (ident.isNotEmpty && ids.contains(ident))) {
+      member = m;
+      break;
+    }
+  }
+
+  String? image(String? raw) {
+    final value = raw?.trim() ?? '';
+    if (value.isEmpty) return null;
+    final convert = cfg.resolveImageUrl;
+    final resolved = (convert == null ? value : convert(value))?.trim() ?? '';
+    return resolved.isEmpty ? null : resolved;
+  }
+
+  final hostName = fromHost?.name.trim() ?? '';
+  final memberName = member?.memberName?.trim() ?? '';
+  final name = hostName.isNotEmpty
+      ? hostName
+      : memberName.isNotEmpty
+      ? memberName
+      : _MinimizedCallWindowState._displayNameForParticipant(
+          participant,
+          fallbackIndex: fallbackIndex,
+        );
+  return IsometrikParticipantProfile(
+    name: name,
+    imageUrl: image(fromHost?.imageUrl) ?? image(member?.memberProfileImageUrl),
+  );
+}
+
+/// The identity itself, then its parts when it is composite
+/// (e.g. `userId|deviceId`, `userId_deviceId`).
+List<String> _identityCandidates(String identity) {
+  final trimmed = identity.trim();
+  final out = <String>[if (trimmed.isNotEmpty) trimmed];
+  for (final part in trimmed.split(RegExp(r'[|,:;/\\_@]'))) {
+    final p = part.trim();
+    if (p.isNotEmpty && !out.contains(p)) out.add(p);
+  }
+  return out;
 }
 
 class _MiniProfileTile extends StatelessWidget {
@@ -2465,7 +2773,7 @@ class _MiniProfileTile extends StatelessWidget {
                     radius: avatarRadius,
                     backgroundColor: bg,
                     child: Text(
-                      _initials(name),
+                      isometrikInitials(name),
                       style: TextStyle(
                         color: Colors.white,
                         fontSize: letterSize,
@@ -2520,16 +2828,6 @@ class _MiniProfileTile extends StatelessWidget {
     );
   }
 
-  static String _initials(String value) {
-    final parts = value
-        .trim()
-        .split(RegExp(r'\s+'))
-        .where((p) => p.isNotEmpty)
-        .toList();
-    if (parts.isEmpty) return '?';
-    return parts.first[0].toUpperCase();
-  }
-
   static Color _avatarColor(String seed) {
     final colors = <Color>[
       const Color(0xFF5E60CE),
@@ -2557,21 +2855,10 @@ class _ProfileAvatar extends StatelessWidget {
   final String? imageUrl;
   final double size;
 
-  static String _initialsOf(String value) {
-    final parts = value
-        .trim()
-        .split(RegExp(r'\s+'))
-        .where((p) => p.isNotEmpty)
-        .toList();
-    if (parts.isEmpty) return '';
-    final first = parts.first.characters.first;
-    if (parts.length == 1) return first.toUpperCase();
-    return (first + parts.last.characters.first).toUpperCase();
-  }
-
   @override
   Widget build(BuildContext context) {
-    final initials = _initialsOf(name);
+    // Person icon (not '?') when there is no name at all.
+    final initials = name.trim().isEmpty ? '' : isometrikInitials(name);
     final url = imageUrl?.trim() ?? '';
     return Container(
       width: size,
@@ -2644,91 +2931,6 @@ class _MiniSelfPreview extends StatelessWidget {
               ),
             ),
         ],
-      ),
-    );
-  }
-}
-
-class _CallControlBar extends StatelessWidget {
-  const _CallControlBar({required this.items});
-
-  final List<_CallControlItem> items;
-
-  @override
-  Widget build(BuildContext context) {
-    return Center(
-      child: Container(
-        constraints: const BoxConstraints(maxWidth: 420),
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-        decoration: BoxDecoration(
-          color: Colors.black.withValues(alpha: 0.45),
-          borderRadius: BorderRadius.circular(36),
-          border: Border.all(color: Colors.white10),
-        ),
-        child: Row(
-          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-          children: items
-              .map(
-                (item) => Expanded(
-                  child: Center(
-                    child: FittedBox(
-                      fit: BoxFit.scaleDown,
-                      child: _ControlIconButton(item: item),
-                    ),
-                  ),
-                ),
-              )
-              .toList(),
-        ),
-      ),
-    );
-  }
-}
-
-class _CallControlItem {
-  const _CallControlItem({
-    required this.icon,
-    this.onTap,
-    this.isActive = false,
-    this.isDanger = false,
-    this.isDisabled = false,
-  });
-
-  final IconData icon;
-  final VoidCallback? onTap;
-  final bool isActive;
-  final bool isDanger;
-  final bool isDisabled;
-}
-
-class _ControlIconButton extends StatelessWidget {
-  const _ControlIconButton({required this.item});
-
-  final _CallControlItem item;
-
-  @override
-  Widget build(BuildContext context) {
-    final bgColor = item.isDanger
-        ? Colors.red
-        : item.isActive
-        ? Colors.white
-        : Colors.white.withValues(alpha: 0.18);
-    final iconColor = item.isDanger
-        ? Colors.white
-        : item.isActive
-        ? Colors.black
-        : Colors.white;
-
-    return Material(
-      color: item.isDisabled ? bgColor.withValues(alpha: 0.35) : bgColor,
-      shape: const CircleBorder(),
-      child: InkWell(
-        customBorder: const CircleBorder(),
-        onTap: item.isDisabled ? null : item.onTap,
-        child: Padding(
-          padding: const EdgeInsets.all(15),
-          child: Icon(item.icon, color: iconColor, size: 24),
-        ),
       ),
     );
   }
