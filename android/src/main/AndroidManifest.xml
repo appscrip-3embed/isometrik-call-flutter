@@ -1,18 +1,26 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-  package="io.isometrik.isometrik_flutter_call">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
   <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
   <!-- Repeating vibration while an incoming call rings. -->
   <uses-permission android:name="android.permission.VIBRATE" />
-  <!-- Screen share: Android 14+ requires a running mediaProjection foreground service. -->
+  <!-- Incoming calls take over the lock screen. Android 14+ grants this only to
+       calling / alarm apps; without it the call shows as a heads-up notification. -->
+  <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+  <!-- Communication audio mode when a call is answered from the notification. -->
+  <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+  <!-- Screen share: Android 14+ requires a running mediaProjection foreground service. -->
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
-  <!-- Sharing sends the app to the background; Android 11+ silences the mic
-       there unless a microphone-type foreground service is running. -->
+  <!-- Ongoing call / screen share in the background: Android 11+ silences the
+       mic there unless a microphone-type foreground service is running. -->
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
   <application>
     <receiver
       android:name=".IsometrikIncomingActionReceiver"
       android:exported="false" />
+    <service
+      android:name=".IsometrikOngoingCallService"
+      android:exported="false"
+      android:foregroundServiceType="microphone" />
     <service
       android:name=".IsometrikScreenCaptureService"
       android:exported="false"

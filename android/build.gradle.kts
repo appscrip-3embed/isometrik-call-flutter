@@ -56,6 +56,8 @@ android {
     testOptions {
         unitTests {
             isIncludeAndroidResources = true
+            // android.* stubs (Handler, Log, ...) return defaults instead of throwing.
+            isReturnDefaultValues = true
             all {
                 it.useJUnitPlatform()
 
@@ -71,6 +73,9 @@ android {
 }
 
 dependencies {
+    // NotificationCompat.CallStyle / Person (also brought in by Flutter; pinned here
+    // because the plugin uses it directly).
+    implementation("androidx.core:core:1.13.1")
     testImplementation("org.jetbrains.kotlin:kotlin-test")
     testImplementation("org.mockito:mockito-core:5.0.0")
 }

@@ -15,6 +15,8 @@ This package mirrors the iOS `LiveKitCall` / `ISMSwiftCall` layering. Use this d
 | **Meeting router** | `lib/src/router/isometrik_meeting_router.dart` | MQTT → typed events (Swift `MQTT+ISMCall.handleTheMeetingEvents`). |
 | **Native bridge** | `lib/src/platform/isometrik_flutter_call_facade.dart` | CallKit / PushKit only (Swift `ISMCallManager` UI-adjacent parts). |
 | **LiveKit helper** | `lib/src/livekit_session_manager.dart` | Room connect/disconnect (Swift `ISMLiveCallView` LiveKit portion). |
+| **Call UI** | `lib/src/ui/` | `IsometrikCallController` (call state, `ChangeNotifier`), `IsometrikCallPage` (view), `IsometrikIncomingCallPage`, `IsometrikParticipantGrid`, sheets, `IsometrikCallTheme` / `IsometrikCallStrings` / `IsometrikCallThemeScope`. |
+| **Utilities** | `lib/src/utils/` | `IsometrikLog` — levels, pluggable sink, redaction. |
 
 ## Meeting router
 
@@ -25,26 +27,67 @@ This package mirrors the iOS `LiveKitCall` / `ISMSwiftCall` layering. Use this d
 
 See **[INTEGRATION.md](../INTEGRATION.md)** for field-by-field setup.
 
-## What stays in the host app (Flutter UI)
+## Call UI
 
-- **In-call UI** (video tiles, controls): Swift `ISMLiveCallView` / `ISMCallControlsView` → build with Flutter + `livekit_client` using `IsometrikLiveKitSessionManager`.
-- **Complex MQTT side-effects** (e.g. multi-device “answered elsewhere”): Swift `MQTT+ISMCall.swift` — listen to `IsometrikMqttService.meetingEvents` and apply your product rules.
+- **Controller / view split.** `IsometrikCallController` owns call state
+  (status, media, video upgrade, end reason, notices, tones, background
+  behaviour); `IsometrikCallPage` only renders it. A host can build its own UI
+  on the controller.
+- **Theme and strings** flow down through `IsometrikCallThemeScope`; widgets
+  never hard-code colours or text. New UI must read
+  `IsometrikCallThemeScope.of(context)` / `.stringsOf(context)`.
+- **Timer** — `callDuration` is a `ValueListenable`, so only the timer text
+  rebuilds each second.
+- **Grid** — `IsometrikGridLayout.compute` is pure (unit-tested);
+  `IsometrikParticipantGrid` lays tiles out from it.
+
+## Call lifecycle and end reasons
+
+- Every call ends once. The SDK remembers meetings the server or another
+  device ended (`isMeetingTerminated`, two-minute TTL) so the native
+  `callEnded` echo does not leave / reject a second time.
+- `IsometrikNativeEndReason` (`local`, `remoteEnded`, `unanswered`,
+  `answeredElsewhere`, `declinedElsewhere`, `failed`) travels to native code:
+  iOS reports it to CallKit (Recents), Android echoes it in `callEnded`.
+- The controller decides the user-facing `IsometrikCallEndReason` and emits
+  one `IsometrikCallLogEntry`; the SDK logs incoming calls that never reached
+  a call screen (missed, declined, answered elsewhere).
+- Call waiting: native ends target a `callId`; ending one call never touches
+  the other.
 
 ## iOS native (`ios/Classes/`)
 
 Implements CallKit + PushKit parity with `ISMCallManager`:
 
 - VoIP token lifecycle → forwarded to Dart (`voipTokenUpdated` / `voipTokenInvalidated`).
-- Outgoing/incoming call UI (`CXStartCallAction`, `reportNewIncomingCall`).
-- No-answer hangup (`scheduleHangup` / `cancelScheduledHangup`).
+- Outgoing/incoming call UI (`CXStartCallAction`, `reportNewIncomingCall`),
+  Recents (`includesCallsInRecents`) and end reasons
+  (`reportCall(with:endedAt:reason:)`).
+- No-answer hangup (`scheduleHangup` / `cancelScheduledHangup`) on the ringing call.
+- `IsometrikCallTonePlayer` — synthesized ringback / busy / ended tones on the
+  CallKit audio session.
+- Call events (`call_event` rows) in the PushKit diagnostics buffer.
 - `canMakeOutgoingCall` via `CXCallObserver`.
 
-## Android
+## Android (`android/src/main/kotlin/`)
 
-REST + MQTT work on Android. CallKit/PushKit are iOS-only; the plugin returns no-op / permissive defaults for native call methods so the same Dart API runs everywhere.
+- `IsometrikFlutterCallPlugin` — method / event channels, incoming call
+  notification (ringtone, vibration, full-screen intent, Answer / Decline),
+  audio routes, permissions, no-answer timer.
+- `IsometrikOngoingCallService` — `microphone` foreground service with a
+  call-style notification (chronometer, **Hang up** → `ongoingCallHangUp`).
+- `IsometrikScreenCaptureService` — `mediaProjection|microphone` service for
+  screen sharing.
+- `IsometrikCallTonePlayer` — `ToneGenerator` tones on the voice-call stream
+  (never changes the audio mode, which flutter_webrtc's AudioSwitch owns).
+- `IsometrikNativeStrings` — localized notification text from
+  `IsometrikCallConfiguration.nativeStrings`.
 
 ## Extension points
 
 - **Custom `apiBaseUrl`**: `IsometrikCallConfiguration.apiBaseUrl`.
-- **Testing**: inject a mock `http.Client` by extending `IsometrikHttpClient` (add optional `httpClient` param if needed) or mock repositories.
+- **Testing**: pass a mock `http.Client` to `IsometrikHttpClient(httpClient:)`,
+  feed MQTT payloads to `IsometrikMqttService.handlePayload`, and route them
+  with `IsometrikMeetingRouter.route`.
+- **Logging**: `IsometrikLog.level` / `IsometrikLog.sink`.
 - **Platform interface**: swap `IsometrikFlutterCallPlatform.instance` in tests (`plugin_platform_interface` pattern).

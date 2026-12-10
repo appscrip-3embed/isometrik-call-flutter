@@ -22,5 +22,8 @@ export 'src/services/isometrik_session_state.dart';
 export 'src/livekit_session_manager.dart';
 export 'src/ui/isometrik_call_controller.dart';
 export 'src/ui/isometrik_call_page.dart';
+export 'src/ui/isometrik_call_theme.dart';
 export 'src/ui/initials.dart';
 export 'src/ui/isometrik_incoming_call_page.dart';
+export 'src/ui/participant_grid.dart';
+export 'src/utils/isometrik_log.dart';

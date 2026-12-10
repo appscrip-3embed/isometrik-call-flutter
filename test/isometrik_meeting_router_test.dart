@@ -63,4 +63,47 @@ void main() {
       isA<IsometrikRoutedMemberLeftOrRejected>(),
     );
   });
+
+  group('video upgrade messages from the peer', () {
+    IsometrikRoutedMeetingEvent route(String body, {String sender = 'u2'}) {
+      final ctx = IsometrikMeetingRouterContext()..currentUserId = 'u1';
+      return IsometrikMeetingRouter(context: ctx)
+          .route(
+            IsometrikMeeting.fromJson(<String, dynamic>{
+              'action': 'messagePublished',
+              'meetingId': 'm1',
+              'senderId': sender,
+              'body': body,
+            }),
+          )
+          .single;
+    }
+
+    test('request / accepted / rejected / cancelled', () {
+      expect(
+        route('requestToSwitchToVideoCall'),
+        isA<IsometrikRoutedVideoUpgradeRequest>(),
+      );
+      expect(
+        route('requestToSwitchToVideoCallAccepted'),
+        isA<IsometrikRoutedVideoUpgradeAccepted>(),
+      );
+      expect(
+        route('requestToSwitchToVideoCallRejected'),
+        isA<IsometrikRoutedVideoUpgradeRejected>(),
+      );
+      expect(
+        route('requestToSwitchToVideoCallCancelled'),
+        isA<IsometrikRoutedVideoUpgradeCancelled>(),
+      );
+    });
+
+    test('own messages and unknown bodies are ignored', () {
+      expect(
+        route('requestToSwitchToVideoCall', sender: 'u1'),
+        isA<IsometrikRoutedIgnored>(),
+      );
+      expect(route('somethingNew'), isA<IsometrikRoutedIgnored>());
+    });
+  });
 }

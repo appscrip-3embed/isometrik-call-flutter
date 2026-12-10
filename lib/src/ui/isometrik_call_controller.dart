@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart'
+    show AppLifecycleListener, AppLifecycleState;
 import 'package:livekit_client/livekit_client.dart';
 // Not exported from the barrel; same import the LiveKit example app uses.
 // ignore: implementation_imports
@@ -9,11 +11,15 @@ import 'package:livekit_client/src/managers/broadcast_manager.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 import '../api/isometrik_api_error.dart';
+import '../configuration/isometrik_call_configuration.dart';
 import '../livekit_session_manager.dart';
 import '../models/models.dart';
 import '../platform/isometrik_flutter_call_facade.dart';
 import '../router/isometrik_meeting_router.dart';
 import '../sdk/isometrik_call_sdk.dart';
+import '../utils/isometrik_log.dart';
+
+const String _tag = 'CallController';
 
 /// Call lifecycle status — mirrors Swift `ISMCallStatus` in `ISMLiveCallView.swift`.
 ///
@@ -35,6 +41,47 @@ enum IsometrikCallStatus {
 
   /// Call has ended.
   ended,
+}
+
+/// Something worth a short toast during a call. See
+/// [IsometrikCallController.notices].
+enum IsometrikCallNoticeKind {
+  /// The other person declined your request to switch to video.
+  videoRequestDeclined,
+
+  /// Your request to switch to video got no answer in time.
+  videoRequestTimedOut,
+
+  /// Someone joined a group call.
+  participantJoined,
+
+  /// Someone left a group call.
+  participantLeft,
+
+  /// Someone invited to a group call declined.
+  inviteeDeclined,
+}
+
+/// One event on [IsometrikCallController.notices].
+@immutable
+class IsometrikCallNotice {
+  const IsometrikCallNotice(
+    this.kind, {
+    this.participantIdentity,
+    this.participantName,
+  });
+
+  final IsometrikCallNoticeKind kind;
+
+  /// LiveKit identity / member id of the person concerned, when known.
+  final String? participantIdentity;
+
+  /// Display name from the media session or MQTT payload, when known.
+  final String? participantName;
+
+  @override
+  String toString() =>
+      'IsometrikCallNotice(${kind.name}, ${participantName ?? participantIdentity})';
 }
 
 /// Manages the full state of an active call: status transitions, timer,
@@ -66,7 +113,9 @@ class IsometrikCallController extends ChangeNotifier {
     this.isGroupCall = false,
     this.members = const <IsometrikCallMember>[],
     IsometrikCallStatus initialStatus = IsometrikCallStatus.calling,
-  }) : _status = initialStatus {
+  }) : _status = initialStatus,
+       _startedAt = DateTime.now(),
+       _everHadVideo = hasVideo {
     _localVideoEnabled = hasVideo;
     // Audio → earpiece (phone-call style). Video → loudspeaker. User can toggle in-call.
     _speaker = hasVideo;
@@ -155,14 +204,31 @@ class IsometrikCallController extends ChangeNotifier {
   // Timer
   // ---------------------------------------------------------------------------
 
+  final DateTime _startedAt;
   DateTime? _connectedAt;
   Timer? _tick;
+  final ValueNotifier<Duration> _callDuration = ValueNotifier<Duration>(
+    Duration.zero,
+  );
+
+  /// When media connected; `null` until then.
+  DateTime? get connectedAt => _connectedAt;
+
+  /// Talk time, updated every second while connected. Bind timer labels to
+  /// this (e.g. with a `ValueListenableBuilder`): the controller itself does
+  /// not notify listeners every second, so the call screen is not rebuilt
+  /// just to move the clock.
+  ValueListenable<Duration> get callDuration => _callDuration;
 
   /// Formatted elapsed time since connected (e.g. "01:23" or "01:02:03").
   String get elapsed {
     final ca = _connectedAt;
     if (ca == null) return '';
-    final d = DateTime.now().difference(ca);
+    return formatDuration(DateTime.now().difference(ca));
+  }
+
+  /// `mm:ss`, or `hh:mm:ss` from one hour.
+  static String formatDuration(Duration d) {
     final h = d.inHours;
     final m = d.inMinutes.remainder(60).toString().padLeft(2, '0');
     final s = d.inSeconds.remainder(60).toString().padLeft(2, '0');
@@ -327,10 +393,98 @@ class IsometrikCallController extends ChangeNotifier {
   // ---------------------------------------------------------------------------
 
   IsometrikMeeting? _videoUpgradeRequest;
+
+  /// The other person asked to switch this audio call to video; show an
+  /// accept / decline prompt and answer with [respondToVideoUpgrade].
   IsometrikMeeting? get videoUpgradeRequest => _videoUpgradeRequest;
 
   bool _publishBusy = false;
   bool get isPublishBusy => _publishBusy;
+
+  bool _videoUpgradePending = false;
+  Timer? _videoUpgradeTimeout;
+
+  /// How long a switch-to-video request waits for an answer.
+  static const Duration videoUpgradeRequestTimeout = Duration(seconds: 30);
+
+  /// This device asked the other person to switch to video and is waiting.
+  bool get isVideoUpgradePending => _videoUpgradePending;
+
+  /// What the camera button does on an audio call (from the SDK configuration).
+  IsometrikVideoUpgradeMode get videoUpgradeMode => sdk.videoUpgradeMode;
+
+  /// The camera button should be offered: always on video calls; on audio
+  /// calls unless [IsometrikVideoUpgradeMode.disabled].
+  bool get canToggleCamera =>
+      _status != IsometrikCallStatus.ended &&
+      (hasVideo || videoUpgradeMode != IsometrikVideoUpgradeMode.disabled);
+
+  /// Video was used at some point (for [IsometrikCallLogEntry.isVideo]).
+  bool _everHadVideo;
+
+  /// Speaker was switched on once because video started.
+  bool _autoSpeakerForVideoDone = false;
+
+  /// Camera turned off because the app went to the background; turned back
+  /// on when it returns.
+  bool _cameraPausedInBackground = false;
+  AppLifecycleListener? _lifecycleListener;
+
+  // ---------------------------------------------------------------------------
+  // Notices
+  // ---------------------------------------------------------------------------
+
+  final StreamController<IsometrikCallNotice> _notices =
+      StreamController<IsometrikCallNotice>.broadcast();
+
+  /// Short-lived events (video request declined, someone joined / left…).
+  /// [IsometrikCallPage] shows them as toasts.
+  Stream<IsometrikCallNotice> get notices => _notices.stream;
+
+  void _notice(IsometrikCallNotice notice) {
+    if (_disposed || _notices.isClosed) return;
+    _notices.add(notice);
+  }
+
+  // ---------------------------------------------------------------------------
+  // End bookkeeping (call log, CallKit end reason, tones)
+  // ---------------------------------------------------------------------------
+
+  IsometrikCallEndReason? _endReason;
+  IsometrikNativeEndReason _nativeEndReason = IsometrikNativeEndReason.local;
+
+  /// The server already ended the meeting: nothing to leave.
+  bool _skipLeave = false;
+  IsometrikCallTone? _toneOnEnd;
+  Future<void>? _cleanupFuture;
+  bool _toneActive = false;
+  bool _ongoingServiceRunning = false;
+
+  /// Why the call ended; `null` while it is still running.
+  IsometrikCallEndReason? get endReason =>
+      _status == IsometrikCallStatus.ended ? _endReason : null;
+
+  IsometrikCallEndReason _defaultEndReason() {
+    if (_connectedAt != null) return IsometrikCallEndReason.completed;
+    return isOutgoing
+        ? IsometrikCallEndReason.cancelled
+        : IsometrikCallEndReason.completed;
+  }
+
+  /// Records why the call is ending (first caller wins) and ends it.
+  void _endWith(
+    IsometrikCallEndReason reason, {
+    IsometrikNativeEndReason native = IsometrikNativeEndReason.local,
+    bool skipLeave = false,
+    IsometrikCallTone? tone,
+  }) {
+    if (_status == IsometrikCallStatus.ended) return;
+    _endReason ??= reason;
+    _nativeEndReason = native;
+    _skipLeave = _skipLeave || skipLeave;
+    _toneOnEnd ??= tone;
+    _setStatus(IsometrikCallStatus.ended);
+  }
 
   // ---------------------------------------------------------------------------
   // Audio routes (speaker / earpiece / AirPods / headset)
@@ -423,6 +577,14 @@ class IsometrikCallController extends ChangeNotifier {
 
   void _attach() {
     sdk.meetingRouterContext.uiMeetingId = meetingId;
+    try {
+      _lifecycleListener = AppLifecycleListener(
+        onStateChange: _onAppLifecycleChanged,
+      );
+    } catch (_) {
+      // No widgets binding (pure Dart tests) — nothing to observe.
+    }
+    unawaited(_updateOngoingCallService());
 
     _mqttSub = sdk.meetingRouter.events.listen(_onMqttEvent);
     _nativeSub = sdk.native.events.listen(_onNativeEvent);
@@ -467,38 +629,48 @@ class IsometrikCallController extends ChangeNotifier {
         // Remote user published — our turn to connect & publish.
         _connectAndPublish();
       case IsometrikRoutedMeetingEnded():
-        debugPrint('IsometrikCallController[$meetingId]: meeting ended');
-        _setStatus(IsometrikCallStatus.ended);
+        IsometrikLog.d(_tag, '[$meetingId] meeting ended by server');
+        final wasConnected = _connectedAt != null;
+        _endWith(
+          !wasConnected && isOutgoing
+              ? IsometrikCallEndReason.noAnswer
+              : IsometrikCallEndReason.completed,
+          native: wasConnected || !isOutgoing
+              ? IsometrikNativeEndReason.remoteEnded
+              : IsometrikNativeEndReason.unanswered,
+          skipLeave: true,
+          tone: wasConnected ? IsometrikCallTone.ended : null,
+        );
       case IsometrikRoutedMemberLeftOrRejected():
-        // Group-call safe behavior:
-        // - joinRequestReject means this local session cannot continue.
-        // - memberLeft should not end everyone; only end when this client left.
-        final action = e.meeting.meetingAction;
-        if (action == IsometrikMeetingAction.joinRequestReject ||
-            _isLocalMemberLeftEvent(e.meeting)) {
-          debugPrint(
-            'IsometrikCallController[$meetingId]: local leave/reject -> end call',
-          );
-          _setStatus(IsometrikCallStatus.ended);
-        } else {
-          debugPrint(
-            'IsometrikCallController[$meetingId]: remote participant left, keeping call active',
-          );
-          _scheduleMembersRefetch();
-          notifyListeners();
-        }
+        _onMemberLeftOrRejected(e.meeting);
       case IsometrikRoutedVideoUpgradeRequest():
+        if (_videoUpgradePending) {
+          // Both asked at once: that is a yes from each side.
+          _videoUpgradeRequest = e.meeting;
+          unawaited(respondToVideoUpgrade(accept: true));
+          return;
+        }
         _videoUpgradeRequest = e.meeting;
         notifyListeners();
       case IsometrikRoutedVideoUpgradeRejected():
         _videoUpgradeRequest = null;
+        if (_videoUpgradePending) {
+          _clearVideoUpgradePending();
+          _notice(
+            const IsometrikCallNotice(
+              IsometrikCallNoticeKind.videoRequestDeclined,
+            ),
+          );
+        }
+        notifyListeners();
+      case IsometrikRoutedVideoUpgradeCancelled():
+        // The requester withdrew (or their request timed out).
+        _videoUpgradeRequest = null;
         notifyListeners();
       case IsometrikRoutedVideoUpgradeAccepted():
         _videoUpgradeRequest = null;
-        hasVideo = true;
-        _localVideoEnabled = true;
-        unawaited(_syncLocalMediaState());
-        notifyListeners();
+        _clearVideoUpgradePending();
+        unawaited(_enableVideo());
       default:
         break;
     }
@@ -515,9 +687,101 @@ class IsometrikCallController extends ChangeNotifier {
     return actor != null && actor == localUserId;
   }
 
+  void _onMemberLeftOrRejected(IsometrikMeeting meeting) {
+    final action = meeting.meetingAction;
+    if (_isLocalMemberLeftEvent(meeting)) {
+      // This user left / declined — here (echo) or on another device.
+      IsometrikLog.d(_tag, '[$meetingId] local leave/reject -> end call');
+      _endWith(
+        _defaultEndReason(),
+        native: IsometrikNativeEndReason.remoteEnded,
+        skipLeave: true,
+      );
+      return;
+    }
+    final who = _nameFromMeeting(meeting);
+    final whoId = meeting.userId ?? meeting.senderId;
+    if (action == IsometrikMeetingAction.joinRequestReject) {
+      if (isMultiParty) {
+        // One invitee declined; everyone else stays on the call.
+        _notice(
+          IsometrikCallNotice(
+            IsometrikCallNoticeKind.inviteeDeclined,
+            participantIdentity: whoId,
+            participantName: who,
+          ),
+        );
+        _scheduleMembersRefetch();
+        notifyListeners();
+        return;
+      }
+      IsometrikLog.d(_tag, '[$meetingId] callee declined');
+      _endWith(
+        IsometrikCallEndReason.declined,
+        native: IsometrikNativeEndReason.remoteEnded,
+        tone: IsometrikCallTone.busy,
+      );
+      return;
+    }
+    if (!isMultiParty && _connectedAt != null) {
+      // 1:1: the other person hung up.
+      IsometrikLog.d(_tag, '[$meetingId] peer left 1:1 call');
+      _endWith(
+        IsometrikCallEndReason.completed,
+        native: IsometrikNativeEndReason.remoteEnded,
+        tone: IsometrikCallTone.ended,
+      );
+      return;
+    }
+    IsometrikLog.d(_tag, '[$meetingId] participant left, call continues');
+    _scheduleMembersRefetch();
+    notifyListeners();
+  }
+
+  static String? _nameFromMeeting(IsometrikMeeting m) {
+    for (final v in <String?>[m.senderName, m.initiatorName]) {
+      final t = v?.trim();
+      if (t != null && t.isNotEmpty) return t;
+    }
+    return null;
+  }
+
   void _onNativeEvent(IsometrikNativeCallEvent e) {
     if (e.type == 'callEnded') {
-      _setStatus(IsometrikCallStatus.ended);
+      // Ignore other calls (e.g. a declined call-waiting call).
+      final callId = (e.payload['callId'] as String?)?.trim();
+      if (callId != null && callId.isNotEmpty && callId != meetingId) return;
+      final reason = (e.payload['reason'] as String?)?.trim();
+      switch (reason) {
+        case 'unanswered':
+          _endWith(
+            _connectedAt == null && isOutgoing
+                ? IsometrikCallEndReason.noAnswer
+                : _defaultEndReason(),
+            native: IsometrikNativeEndReason.unanswered,
+          );
+        case 'failed':
+          _endWith(
+            IsometrikCallEndReason.failed,
+            native: IsometrikNativeEndReason.failed,
+          );
+        case 'remoteEnded' || 'answeredElsewhere' || 'declinedElsewhere':
+          _endWith(
+            _defaultEndReason(),
+            native: IsometrikNativeEndReason.remoteEnded,
+            skipLeave: true,
+          );
+        default:
+          // Hung up from the system call UI / notification.
+          _endWith(_defaultEndReason());
+      }
+      return;
+    }
+    if (e.type == 'ongoingCallHangUp') {
+      // Android "Hang up" action on the ongoing-call notification.
+      final callId = (e.payload['callId'] as String?)?.trim();
+      if (callId != null && callId.isNotEmpty && callId != meetingId) return;
+      unawaited(endCall());
       return;
     }
     // iOS CallKit: session activates before LiveKit may have connected (cold wake). Poll until the
@@ -564,7 +828,7 @@ class IsometrikCallController extends ChangeNotifier {
           try {
             await local.setMicrophoneEnabled(!_muted);
           } catch (err) {
-            debugPrint('IsometrikCallController: native mute sync error: $err');
+            IsometrikLog.w(_tag, 'native mute sync error: $err');
           }
         }());
       }
@@ -595,15 +859,12 @@ class IsometrikCallController extends ChangeNotifier {
       if (_speaker == raw) return;
       _speaker = raw;
       notifyListeners();
-      final room = _liveKit.currentRoom;
-      if (room != null) {
+      if (_liveKit.currentRoom != null) {
         unawaited(() async {
           try {
-            await room.setSpeakerOn(_speaker);
+            await _setLiveKitSpeaker(_speaker);
           } catch (err) {
-            debugPrint(
-              'IsometrikCallController: speakerUpdated → LiveKit error: $err',
-            );
+            IsometrikLog.w(_tag, 'speakerUpdated → LiveKit error: $err');
           }
         }());
       }
@@ -613,29 +874,148 @@ class IsometrikCallController extends ChangeNotifier {
   void _setStatus(IsometrikCallStatus s) {
     if (_status == s || _status == IsometrikCallStatus.ended) return;
     _status = s;
-    if (s == IsometrikCallStatus.ended) {
-      unawaited(_cleanupAfterEnded());
+    switch (s) {
+      case IsometrikCallStatus.ringing:
+        if (isOutgoing) unawaited(_startTone(IsometrikCallTone.ringback));
+      case IsometrikCallStatus.connected:
+        unawaited(_stopTone());
+      case IsometrikCallStatus.ended:
+        _cleanupFuture ??= _cleanupAfterEnded();
+      case IsometrikCallStatus.calling || IsometrikCallStatus.connecting:
+        break;
     }
-    notifyListeners();
+    _safeNotify();
   }
 
   Future<void> _cleanupAfterEnded() async {
     if (_endedCleanupStarted) return;
     _endedCleanupStarted = true;
+    final endedAt = DateTime.now();
+    final reason = _endReason ??= _defaultEndReason();
+    _clearVideoUpgradePending();
+    _videoUpgradeRequest = null;
     _iosLiveKitAudioHandoffDone = false;
     _isMinimized = false;
     _tick?.cancel();
+
+    // Leave before anything async: it marks the meeting as ended in the SDK,
+    // so the native `callEnded` echo sends no second leave / reject.
+    Future<void>? leave;
+    if (!_skipLeave) {
+      leave = sdk.leaveMeetingOnce(meetingId).catchError((Object e) {
+        IsometrikLog.w(_tag, '[$meetingId] leave failed', e);
+      });
+    }
+    await _stopTone();
     try {
       await _disconnectMedia();
     } catch (_) {}
+    await _stopOngoingCallService();
     // Idempotent on native side; safe for remote-ended and local-ended paths.
     try {
-      await sdk.endNativeCall();
+      await sdk.endNativeCall(reason: _nativeEndReason, meetingId: meetingId);
     } catch (_) {}
     if (defaultTargetPlatform == TargetPlatform.iOS) {
       try {
         await sdk.native.endIosVoipCallAudio();
       } catch (_) {}
+    }
+    final tone = _toneOnEnd;
+    if (tone != null) await _startTone(tone);
+
+    sdk.reportCallLog(
+      IsometrikCallLogEntry(
+        meetingId: meetingId,
+        direction: isOutgoing
+            ? IsometrikCallDirection.outgoing
+            : IsometrikCallDirection.incoming,
+        endReason: reason,
+        startedAt: _startedAt,
+        connectedAt: _connectedAt,
+        endedAt: endedAt,
+        isVideo: _everHadVideo,
+        isGroup: isMultiParty,
+        peerName: peerName,
+        peerImageUrl: peerImageUrl,
+      ),
+    );
+    await leave;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Tones / Android ongoing-call service
+  // ---------------------------------------------------------------------------
+
+  Future<void> _startTone(IsometrikCallTone tone) async {
+    final sounds = sdk.callSounds;
+    final enabled = switch (tone) {
+      IsometrikCallTone.ringback => sounds.ringback,
+      IsometrikCallTone.busy => sounds.busy,
+      IsometrikCallTone.ended => sounds.callEnded,
+    };
+    if (!enabled) return;
+    // Ringback only while still dialling.
+    if (tone == IsometrikCallTone.ringback &&
+        _status != IsometrikCallStatus.ringing &&
+        _status != IsometrikCallStatus.calling) {
+      return;
+    }
+    _toneActive = tone == IsometrikCallTone.ringback;
+    await sdk.native.startCallTone(tone, speaker: _speaker);
+  }
+
+  Future<void> _stopTone() async {
+    if (!_toneActive) return;
+    _toneActive = false;
+    await sdk.native.stopCallTone();
+  }
+
+  static bool get _isAndroid =>
+      !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+
+  /// Android: foreground service + "Ongoing call" notification, so the
+  /// microphone keeps working when the app is in the background. Started as
+  /// soon as the call screen exists (the app is in the foreground then, which
+  /// Android 14 requires for a microphone service), refreshed on connect.
+  Future<void> _updateOngoingCallService() async {
+    if (!_isAndroid || _status == IsometrikCallStatus.ended) return;
+    if (!(sdk.configuration?.androidOngoingCallNotification ?? true)) return;
+    _ongoingServiceRunning = true;
+    await sdk.native.startOngoingCallService(
+      title: peerName,
+      hasVideo: hasVideo,
+      connectedAt: _connectedAt,
+      callId: meetingId,
+    );
+  }
+
+  Future<void> _stopOngoingCallService() async {
+    if (!_ongoingServiceRunning) return;
+    _ongoingServiceRunning = false;
+    await sdk.native.stopOngoingCallService();
+  }
+
+  // ---------------------------------------------------------------------------
+  // App lifecycle: camera off in the background
+  // ---------------------------------------------------------------------------
+
+  void _onAppLifecycleChanged(AppLifecycleState state) {
+    if (_status == IsometrikCallStatus.ended) return;
+    switch (state) {
+      case AppLifecycleState.hidden || AppLifecycleState.paused:
+        // Neither OS lets a backgrounded app keep the camera: turn it off so
+        // others see the camera-off tile instead of a frozen frame.
+        if (_localVideoEnabled && !_cameraPausedInBackground) {
+          _cameraPausedInBackground = true;
+          unawaited(_syncLocalMediaState());
+        }
+      case AppLifecycleState.resumed:
+        if (_cameraPausedInBackground) {
+          _cameraPausedInBackground = false;
+          unawaited(_syncLocalMediaState());
+        }
+      case AppLifecycleState.inactive || AppLifecycleState.detached:
+        break;
     }
   }
 
@@ -643,8 +1023,24 @@ class IsometrikCallController extends ChangeNotifier {
   /// Called when: (a) outgoing call — remote publishingStarted,
   ///              (b) incoming call — after accept API succeeds.
   Future<void> _connectAndPublish() async {
-    if (_status == IsometrikCallStatus.connected) return;
+    // Group calls can see several "remote published" events and the
+    // permission retry can race the first attempt: connect once.
+    if (_status == IsometrikCallStatus.connected ||
+        _status == IsometrikCallStatus.ended ||
+        _connectInFlight) {
+      return;
+    }
+    _connectInFlight = true;
+    try {
+      await _connectAndPublishOnce();
+    } finally {
+      _connectInFlight = false;
+    }
+  }
 
+  bool _connectInFlight = false;
+
+  Future<void> _connectAndPublishOnce() async {
     final granted = await _ensureRequiredPermissions();
     if (!granted) {
       if (defaultTargetPlatform == TargetPlatform.iOS && !isOutgoing) {
@@ -652,14 +1048,18 @@ class IsometrikCallController extends ChangeNotifier {
       }
       return;
     }
+    if (_status == IsometrikCallStatus.ended) return;
 
-    _connectedAt = DateTime.now();
+    final connectedAt = DateTime.now();
+    _connectedAt = connectedAt;
     _setStatus(IsometrikCallStatus.connected);
 
     _tick?.cancel();
+    _callDuration.value = Duration.zero;
     _tick = Timer.periodic(const Duration(seconds: 1), (_) {
-      notifyListeners();
+      _callDuration.value = DateTime.now().difference(connectedAt);
     });
+    unawaited(_updateOngoingCallService());
 
     // Cancel the no-answer hangup timer (mirrors Swift startTheCall).
     if (sdk.invokesNativeCallBridge) {
@@ -697,14 +1097,15 @@ class IsometrikCallController extends ChangeNotifier {
           await _iosRefreshNativeVoipAudio(hardReset: hasVideo);
         }
       } catch (e) {
-        debugPrint('IsometrikCallController: LiveKit connect error: $e');
+        IsometrikLog.e(_tag, '[$meetingId] LiveKit connect failed', e);
       }
     }
+    if (_status == IsometrikCallStatus.ended) return;
 
     try {
       await sdk.startPublishing(meetingId: meetingId);
     } catch (e) {
-      debugPrint('IsometrikCallController: startPublishing error: $e');
+      IsometrikLog.w(_tag, '[$meetingId] startPublishing failed', e);
     }
 
     if (defaultTargetPlatform == TargetPlatform.iOS &&
@@ -746,7 +1147,7 @@ class IsometrikCallController extends ChangeNotifier {
       }
       final room = _liveKit.currentRoom;
       if (room != null) {
-        await room.setSpeakerOn(_speaker);
+        await _setLiveKitSpeaker(_speaker);
         if (!_muted) {
           await room.localParticipant?.setMicrophoneEnabled(true);
         }
@@ -755,7 +1156,7 @@ class IsometrikCallController extends ChangeNotifier {
         await _syncLocalAudioState(syncNativeMute: false);
       }
     } catch (e) {
-      debugPrint('IsometrikCallController: _iosRefreshNativeVoipAudio: $e');
+      IsometrikLog.w(_tag, '_iosRefreshNativeVoipAudio: $e');
     }
   }
 
@@ -765,7 +1166,7 @@ class IsometrikCallController extends ChangeNotifier {
       await sdk.native.handoffIosVoipCallAudioToLiveKit();
       _iosLiveKitAudioHandoffDone = true;
     } catch (e) {
-      debugPrint('IsometrikCallController: _iosHandoffAudioToLiveKit: $e');
+      IsometrikLog.w(_tag, '_iosHandoffAudioToLiveKit: $e');
     }
   }
 
@@ -802,14 +1203,12 @@ class IsometrikCallController extends ChangeNotifier {
       final room = _liveKit.currentRoom;
       if (room != null) {
         try {
-          await room.setSpeakerOn(_speaker);
+          await _setLiveKitSpeaker(_speaker);
           if (!_muted) {
             await room.localParticipant?.setMicrophoneEnabled(true);
           }
         } catch (e) {
-          debugPrint(
-            'IsometrikCallController: refreshIosAudioAfterAppForegrounded: $e',
-          );
+          IsometrikLog.w(_tag, 'refreshIosAudioAfterAppForegrounded: $e');
         }
       }
       return;
@@ -951,7 +1350,7 @@ class IsometrikCallController extends ChangeNotifier {
         try {
           await local.setMicrophoneEnabled(!_muted);
         } catch (e) {
-          debugPrint('IsometrikCallController: toggleMute error: $e');
+          IsometrikLog.w(_tag, 'toggleMute error: $e');
         }
       }
       // Always mirror mute to CallKit / ConnectionService — previously we only updated
@@ -980,12 +1379,11 @@ class IsometrikCallController extends ChangeNotifier {
         await sdk.native.setSpeaker(_speaker);
       } catch (_) {}
     }
-    final room = _liveKit.currentRoom;
-    if (room != null) {
+    if (_liveKit.currentRoom != null) {
       try {
-        await room.setSpeakerOn(_speaker);
+        await _setLiveKitSpeaker(_speaker);
       } catch (e) {
-        debugPrint('IsometrikCallController: applySpeakerRoute error: $e');
+        IsometrikLog.w(_tag, 'applySpeakerRoute error: $e');
       }
     }
   }
@@ -1014,7 +1412,7 @@ class IsometrikCallController extends ChangeNotifier {
       if (_disposed || _audioRouteSelectInProgress) return;
       _setAudioRoutes(routes);
     } catch (e) {
-      debugPrint('IsometrikCallController: getAudioRoutes error: $e');
+      IsometrikLog.w(_tag, 'getAudioRoutes error: $e');
     }
   }
 
@@ -1085,10 +1483,10 @@ class IsometrikCallController extends ChangeNotifier {
         if (device != null) {
           await Hardware.instance.selectAudioOutput(device);
         } else if (room != null) {
-          await room.setSpeakerOn(toSpeaker);
+          await _setLiveKitSpeaker(toSpeaker);
         }
       } catch (e) {
-        debugPrint('IsometrikCallController: selectAudioOutput error: $e');
+        IsometrikLog.w(_tag, 'selectAudioOutput error: $e');
       }
       return;
     }
@@ -1096,15 +1494,15 @@ class IsometrikCallController extends ChangeNotifier {
     // natively so the preferred input (AirPods / earpiece) sticks.
     if (room != null) {
       try {
-        await room.setSpeakerOn(toSpeaker);
+        await _setLiveKitSpeaker(toSpeaker);
       } catch (e) {
-        debugPrint('IsometrikCallController: setSpeakerOn error: $e');
+        IsometrikLog.w(_tag, 'setSpeakerOn error: $e');
       }
     }
     try {
       await sdk.native.setAudioRoute(route);
     } catch (e) {
-      debugPrint('IsometrikCallController: setAudioRoute error: $e');
+      IsometrikLog.w(_tag, 'setAudioRoute error: $e');
     }
   }
 
@@ -1130,10 +1528,10 @@ class IsometrikCallController extends ChangeNotifier {
           _meetingMembers = data.members;
           _membersLoadedOnce = true;
         case IsometrikFailure(:final error):
-          debugPrint('IsometrikCallController: fetch members error: $error');
+          IsometrikLog.w(_tag, 'fetch members error: $error');
       }
     } catch (e) {
-      debugPrint('IsometrikCallController: fetch members error: $e');
+      IsometrikLog.w(_tag, 'fetch members error: $e');
     } finally {
       _membersFetchInFlight = false;
       _membersLoading = false;
@@ -1210,10 +1608,11 @@ class IsometrikCallController extends ChangeNotifier {
     }
 
     _localVideoEnabled = target;
+    if (target) _everHadVideo = true;
     notifyListeners();
 
     final local = _liveKit.currentRoom?.localParticipant;
-    if (local == null) return;
+    if (local == null || _cameraPausedInBackground) return;
     try {
       await local.setCameraEnabled(
         target,
@@ -1224,7 +1623,7 @@ class IsometrikCallController extends ChangeNotifier {
         ),
       );
     } catch (e) {
-      debugPrint('IsometrikCallController: toggleLocalVideo error: $e');
+      IsometrikLog.w(_tag, 'toggleLocalVideo error: $e');
     }
     notifyListeners();
   }
@@ -1264,40 +1663,124 @@ class IsometrikCallController extends ChangeNotifier {
       }
       _isFrontCamera = targetIsFront;
     } catch (e) {
-      debugPrint('IsometrikCallController: flipCamera error: $e');
+      IsometrikLog.w(_tag, 'flipCamera error: $e');
     } finally {
       _cameraFlipInProgress = false;
       notifyListeners();
     }
   }
 
-  /// End the call: disconnect media, end CallKit, leave meeting.
+  /// Hang up: leave the meeting, disconnect media, end the system call UI.
+  /// Completes when teardown is done.
   Future<void> endCall() async {
-    if (_status == IsometrikCallStatus.ended) return;
-    _setStatus(IsometrikCallStatus.ended);
-    _isMinimized = false;
-    await _disconnectMedia();
-    try {
-      await sdk.endNativeCall();
-    } catch (_) {}
-    try {
-      await sdk.leaveMeetingOnce(meetingId);
-    } catch (_) {}
+    if (_status == IsometrikCallStatus.ended) {
+      await _cleanupFuture;
+      return;
+    }
+    _endWith(_defaultEndReason());
+    await _cleanupFuture;
   }
 
-  /// Send a video upgrade request to the peer (MQTT publishMessage).
+  /// The camera button. On a video call it turns the camera on / off. On an
+  /// audio call it follows [videoUpgradeMode]:
+  /// * [IsometrikVideoUpgradeMode.direct] (and every group call) — camera on
+  ///   straight away;
+  /// * [IsometrikVideoUpgradeMode.requestApproval] — asks the other person
+  ///   first; tapping again while waiting withdraws the request;
+  /// * [IsometrikVideoUpgradeMode.disabled] — does nothing.
+  Future<void> toggleCamera() async {
+    if (_status == IsometrikCallStatus.ended) return;
+    if (hasVideo) return toggleLocalVideo();
+    switch (videoUpgradeMode) {
+      case IsometrikVideoUpgradeMode.disabled:
+        return;
+      case IsometrikVideoUpgradeMode.direct:
+        return _enableVideo();
+      case IsometrikVideoUpgradeMode.requestApproval:
+        if (isMultiParty) return _enableVideo();
+        if (_videoUpgradePending) return cancelVideoUpgradeRequest();
+        return requestVideoUpgrade();
+    }
+  }
+
+  /// Turns this audio call into a video call locally: camera on (after the
+  /// camera permission) and, the first time, loudspeaker instead of earpiece.
+  Future<void> _enableVideo() async {
+    if (_status == IsometrikCallStatus.ended) return;
+    final granted = await _ensureRequiredPermissionsForVideoUpgrade();
+    if (!granted || _status == IsometrikCallStatus.ended) return;
+    hasVideo = true;
+    _everHadVideo = true;
+    _localVideoEnabled = true;
+    _safeNotify();
+    await _preferSpeakerForVideo();
+    await _syncLocalMediaState();
+    unawaited(_updateOngoingCallService());
+    _safeNotify();
+  }
+
+  /// Video calls belong on the loudspeaker — once, and only when nothing else
+  /// (AirPods, headset, a route the user picked) is in use.
+  Future<void> _preferSpeakerForVideo() async {
+    if (_autoSpeakerForVideoDone) return;
+    _autoSpeakerForVideoDone = true;
+    if (_speaker || hasExternalAudioDevice || _userAudioRoute != null) return;
+    _speaker = true;
+    _safeNotify();
+    await _applySpeakerRoute();
+  }
+
+  /// Ask the other person to switch to video (WhatsApp style). Waits up to
+  /// [videoUpgradeRequestTimeout]; see [isVideoUpgradePending].
   Future<void> requestVideoUpgrade() async {
-    if (_publishBusy || meetingId.isEmpty) return;
+    if (_publishBusy || meetingId.isEmpty || _videoUpgradePending) return;
+    if (_status == IsometrikCallStatus.ended) return;
+    // Check the camera permission before asking the other side.
+    final granted = await _ensureRequiredPermissionsForVideoUpgrade(
+      restoreHasVideo: true,
+    );
+    if (!granted) return;
     _publishBusy = true;
-    notifyListeners();
+    _safeNotify();
     try {
-      await sdk.publishVideoUpgradeRequest(meetingId: meetingId);
+      final r = await sdk.publishVideoUpgradeRequest(meetingId: meetingId);
+      if (r is IsometrikSuccess<Null>) {
+        _videoUpgradePending = true;
+        _videoUpgradeTimeout?.cancel();
+        _videoUpgradeTimeout = Timer(videoUpgradeRequestTimeout, () {
+          if (!_videoUpgradePending) return;
+          unawaited(cancelVideoUpgradeRequest());
+          _notice(
+            const IsometrikCallNotice(
+              IsometrikCallNoticeKind.videoRequestTimedOut,
+            ),
+          );
+        });
+      }
     } catch (e) {
-      debugPrint('IsometrikCallController: requestVideoUpgrade error: $e');
+      IsometrikLog.w(_tag, '[$meetingId] requestVideoUpgrade failed', e);
     } finally {
       _publishBusy = false;
-      notifyListeners();
+      _safeNotify();
     }
+  }
+
+  /// Withdraw a pending [requestVideoUpgrade].
+  Future<void> cancelVideoUpgradeRequest() async {
+    if (!_videoUpgradePending) return;
+    _clearVideoUpgradePending();
+    _safeNotify();
+    try {
+      await sdk.publishVideoUpgradeCancelled(meetingId: meetingId);
+    } catch (e) {
+      IsometrikLog.w(_tag, '[$meetingId] cancel video request failed', e);
+    }
+  }
+
+  void _clearVideoUpgradePending() {
+    _videoUpgradePending = false;
+    _videoUpgradeTimeout?.cancel();
+    _videoUpgradeTimeout = null;
   }
 
   /// Accept or decline an incoming video upgrade request.
@@ -1311,15 +1794,16 @@ class IsometrikCallController extends ChangeNotifier {
         final granted = await _ensureRequiredPermissionsForVideoUpgrade();
         if (!granted) return;
         await sdk.publishVideoUpgradeAccepted(meetingId: meetingId);
-        hasVideo = true;
-        _localVideoEnabled = true;
-        await _syncLocalMediaState();
+        _clearVideoUpgradePending();
+        _videoUpgradeRequest = null;
+        _publishBusy = false;
+        await _enableVideo();
       } else {
         await sdk.publishVideoUpgradeRejected(meetingId: meetingId);
       }
       _videoUpgradeRequest = null;
     } catch (e) {
-      debugPrint('IsometrikCallController: respondToVideoUpgrade error: $e');
+      IsometrikLog.w(_tag, 'respondToVideoUpgrade error: $e');
     } finally {
       _publishBusy = false;
       notifyListeners();
@@ -1327,11 +1811,16 @@ class IsometrikCallController extends ChangeNotifier {
   }
 
   /// Video upgrade is only allowed when both microphone and camera are granted.
-  Future<bool> _ensureRequiredPermissionsForVideoUpgrade() async {
+  ///
+  /// With [restoreHasVideo] the call stays audio-only afterwards (permission
+  /// check before asking the other person).
+  Future<bool> _ensureRequiredPermissionsForVideoUpgrade({
+    bool restoreHasVideo = false,
+  }) async {
     final previousHasVideo = hasVideo;
     hasVideo = true;
     final granted = await _ensureRequiredPermissions();
-    if (!granted) {
+    if (!granted || restoreHasVideo) {
       hasVideo = previousHasVideo;
     }
     return granted;
@@ -1343,7 +1832,7 @@ class IsometrikCallController extends ChangeNotifier {
     if (local == null) return;
     try {
       await local.setCameraEnabled(
-        hasVideo && _localVideoEnabled,
+        hasVideo && _localVideoEnabled && !_cameraPausedInBackground,
         cameraCaptureOptions: CameraCaptureOptions(
           cameraPosition: _isFrontCamera
               ? CameraPosition.front
@@ -1351,7 +1840,7 @@ class IsometrikCallController extends ChangeNotifier {
         ),
       );
     } catch (e) {
-      debugPrint('IsometrikCallController: syncLocalMediaState error: $e');
+      IsometrikLog.w(_tag, 'syncLocalMediaState error: $e');
     }
   }
 
@@ -1367,7 +1856,7 @@ class IsometrikCallController extends ChangeNotifier {
         await _syncNativeCallUiIndicators();
       }
     } catch (e) {
-      debugPrint('IsometrikCallController: syncLocalAudioState error: $e');
+      IsometrikLog.w(_tag, 'syncLocalAudioState error: $e');
     }
   }
 
@@ -1425,9 +1914,7 @@ class IsometrikCallController extends ChangeNotifier {
       }
       return await _setAndroidScreenShare(enabled, local);
     } catch (e) {
-      debugPrint(
-        'IsometrikCallController: setScreenShareEnabled($enabled): $e',
-      );
+      IsometrikLog.w(_tag, 'setScreenShareEnabled($enabled): $e');
       if (enabled) await _stopAndroidCaptureService();
       return enabled
           ? 'Could not start screen sharing.'
@@ -1499,7 +1986,7 @@ class IsometrikCallController extends ChangeNotifier {
     try {
       await sdk.native.stopScreenCaptureService();
     } catch (e) {
-      debugPrint('IsometrikCallController: stopScreenCaptureService: $e');
+      IsometrikLog.w(_tag, 'stopScreenCaptureService: $e');
     }
   }
 
@@ -1561,7 +2048,7 @@ class IsometrikCallController extends ChangeNotifier {
         await _stopAndroidCaptureService();
       }
     } catch (e) {
-      debugPrint('IsometrikCallController: stop share on takeover: $e');
+      IsometrikLog.w(_tag, 'stop share on takeover: $e');
     } finally {
       _screenShareBusy = false;
       _safeNotify();
@@ -1576,6 +2063,10 @@ class IsometrikCallController extends ChangeNotifier {
     _roomListener = listener;
     listener
       ..on<TrackSubscribedEvent>((e) {
+        if (e.track is VideoTrack && !e.publication.isScreenShare) {
+          _everHadVideo = true;
+          unawaited(_preferSpeakerForVideo());
+        }
         if (e.publication.isScreenShare) {
           // Adaptive stream can pause a share before its tile has a size.
           unawaited(e.publication.enable());
@@ -1615,12 +2106,30 @@ class IsometrikCallController extends ChangeNotifier {
       })
       // Drives the speaking indicator on camera-off tiles.
       ..on<ActiveSpeakersChangedEvent>((_) => _safeNotify())
-      ..on<ParticipantConnectedEvent>((_) {
+      ..on<ParticipantConnectedEvent>((e) {
+        if (isMultiParty) {
+          _notice(
+            IsometrikCallNotice(
+              IsometrikCallNoticeKind.participantJoined,
+              participantIdentity: e.participant.identity,
+              participantName: e.participant.name,
+            ),
+          );
+        }
         _scheduleMembersRefetch();
         _safeNotify();
       })
       ..on<ParticipantDisconnectedEvent>((e) {
         _screenShareStartedAt.remove(e.participant.identity);
+        if (isMultiParty) {
+          _notice(
+            IsometrikCallNotice(
+              IsometrikCallNoticeKind.participantLeft,
+              participantIdentity: e.participant.identity,
+              participantName: e.participant.name,
+            ),
+          );
+        }
         _scheduleMembersRefetch();
         _safeNotify();
       });
@@ -1649,6 +2158,10 @@ class IsometrikCallController extends ChangeNotifier {
     if (!_disposed) notifyListeners();
   }
 
+  /// LiveKit's speaker preference (replaces the deprecated `Room.setSpeakerOn`).
+  static Future<void> _setLiveKitSpeaker(bool on) =>
+      AudioManager.instance.setSpeakerOutputPreferred(on);
+
   /// Handle incoming call acceptance — call accept API, then connect media.
   /// Typically called by the SDK's auto handler; exposed for manual use.
   Future<void> handleIncomingAccepted() async {
@@ -1659,7 +2172,11 @@ class IsometrikCallController extends ChangeNotifier {
         rtcToken = data.rtcToken;
         await _connectAndPublish();
       case IsometrikFailure():
-        _setStatus(IsometrikCallStatus.ended);
+        _endWith(
+          IsometrikCallEndReason.failed,
+          native: IsometrikNativeEndReason.failed,
+          skipLeave: true,
+        );
     }
   }
 
@@ -1681,6 +2198,12 @@ class IsometrikCallController extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _tick?.cancel();
+    _clearVideoUpgradePending();
+    _lifecycleListener?.dispose();
+    _lifecycleListener = null;
+    unawaited(_notices.close());
+    unawaited(_stopTone());
+    unawaited(_stopOngoingCallService());
     _audioRoutesRefreshTimer?.cancel();
     _membersRefetchTimer?.cancel();
     unawaited(_hardwareDeviceSub?.cancel());
@@ -1694,5 +2217,6 @@ class IsometrikCallController extends ChangeNotifier {
     }
     unawaited(_disconnectMedia());
     super.dispose();
+    _callDuration.dispose();
   }
 }

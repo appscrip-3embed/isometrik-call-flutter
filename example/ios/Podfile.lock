@@ -11,7 +11,7 @@ PODS:
     - Flutter
   - isometrik_flutter_call (0.0.1):
     - Flutter
-    - WebRTC-SDK (= 150.7871.01)
+    - WebRTC-SDK
   - livekit_client (2.13.1):
     - Flutter
     - flutter_webrtc
@@ -61,10 +61,10 @@ EXTERNAL SOURCES:
 SPEC CHECKSUMS:
   connectivity_plus: cb623214f4e1f6ef8fe7403d580fdad517d2f7dd
   device_info_plus: 21fcca2080fbcd348be798aa36c3e5ed849eefbe
-  Flutter: cabc95a1d2626b1b06e7179b784ebcf0c0cde467
+  Flutter: 71a624a5bc0c04062bf19101d501e466baf2fb47
   flutter_webrtc: 99283145164f482a16bf7122ef407b5d59d43158
   integration_test: 4a889634ef21a45d28d50d622cf412dc6d9f586e
-  isometrik_flutter_call: 7934ab6936c151bf8edbfc24a08ee039b571616c
+  isometrik_flutter_call: cdfa3029cf687c1eb7c8b7f3536325fc3201d967
   livekit_client: 8d11d6ce08ea4a817775ebd83353fedabd944205
   permission_handler_apple: 92d754bbaa7361d436db2d6c3c1c2a0fdcec462e
   shared_preferences_foundation: 7036424c3d8ec98dfe75ff1667cb0cd531ec82bb
@@ -72,4 +72,4 @@ SPEC CHECKSUMS:
 
 PODFILE CHECKSUM: 6a96d3f530b7e50f2f984ad24559095f9ec97188
 
-COCOAPODS: 1.16.2
+COCOAPODS: 1.17.0

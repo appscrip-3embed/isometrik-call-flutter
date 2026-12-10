@@ -69,15 +69,41 @@ public class IsometrikFlutterCallPlugin: NSObject, FlutterPlugin, FlutterStreamH
 
   private var pushRegistry: PKPushRegistry?
   private let callController = CXCallController()
-  private let provider: CXProvider = {
-    let config = CXProviderConfiguration(localizedName: "Isometrik Call")
+  /// Reconfigured on `initialize` (Recents, icon) — see `makeProviderConfiguration`.
+  private let provider = CXProvider(
+    configuration: IsometrikFlutterCallPlugin.makeProviderConfiguration([:])
+  )
+
+  /// CallKit shows the **host app's** display name (no hard-coded SDK name).
+  static func makeProviderConfiguration(_ cfg: [String: Any]) -> CXProviderConfiguration {
+    let config = CXProviderConfiguration()
     config.supportsVideo = true
     config.maximumCallGroups = 1
     // Allow call waiting while an active call exists (End & Accept flow).
     config.maximumCallsPerCallGroup = 2
     config.supportedHandleTypes = [.generic]
-    return CXProvider(configuration: config)
-  }()
+    // Incoming, outgoing and missed calls appear in the Phone app's Recents.
+    config.includesCallsInRecents = cfg["includeCallsInRecents"] as? Bool ?? true
+    if let name = cfg["callKitIconTemplateImageName"] as? String, !name.isEmpty {
+      if let image = UIImage(named: name) {
+        config.iconTemplateImageData = image.pngData()
+      } else {
+        NSLog("[ISMCall] callKitIconTemplateImageName '%@' not found in the app's assets", name)
+      }
+    }
+    return config
+  }
+
+  /// Ringing incoming call (cleared on answer / end) — the no-answer timer
+  /// must hit this call, never the call already in progress.
+  private var ringingIncomingUUID: UUID?
+  /// Per-call bookkeeping for the call-event diagnostics rows.
+  private var callStartedAt: [UUID: Date] = [:]
+  private var callConnectedAt: [UUID: Date] = [:]
+  private var outgoingCallUUIDs: Set<UUID> = []
+  /// Video flag per ringing call, applied when it is answered (call waiting
+  /// must not overwrite the flag of the call in progress).
+  private var incomingHasVideo: [UUID: Bool] = [:]
 
   private var activeCallUUID: UUID?
   private var activeCallId: String?
@@ -186,6 +212,7 @@ public class IsometrikFlutterCallPlugin: NSObject, FlutterPlugin, FlutterStreamH
     switch call.method {
     case "initialize":
       configuration = call.arguments as? [String: Any] ?? [:]
+      provider.configuration = Self.makeProviderConfiguration(configuration)
       result(nil)
     case "updateUserSession":
       let args = call.arguments as? [String: Any] ?? [:]
@@ -222,7 +249,12 @@ public class IsometrikFlutterCallPlugin: NSObject, FlutterPlugin, FlutterStreamH
       let hasVideo = args["hasVideo"] as? Bool ?? false
       startOutgoingCall(calleeName: calleeName, callId: callId, hasVideo: hasVideo, metadata: args["metadata"] as? [String: Any] ?? [:], result: result)
     case "endCurrentCall":
-      endCurrentCall(result: result)
+      let args = call.arguments as? [String: Any] ?? [:]
+      endCurrentCall(
+        callId: args["callId"] as? String,
+        reason: args["reason"] as? String ?? "local",
+        result: result
+      )
     case "setMute":
       let args = call.arguments as? [String: Any] ?? [:]
       setMute(args["isMuted"] as? Bool ?? false, result: result)
@@ -302,6 +334,25 @@ public class IsometrikFlutterCallPlugin: NSObject, FlutterPlugin, FlutterStreamH
     case "stopIncomingRinger":
       IsometrikIncomingRinger.shared.stop()
       result(nil)
+    case "startCallTone":
+      let args = call.arguments as? [String: Any] ?? [:]
+      guard let tone = IsometrikCallTonePlayer.Tone(rawValue: args["tone"] as? String ?? "") else {
+        result(FlutterError(code: "invalid_args", message: "unknown tone", details: nil))
+        return
+      }
+      IsometrikCallTonePlayer.shared.play(
+        tone,
+        speaker: args["speaker"] as? Bool ?? false,
+        callKitCallActive: activeCallUUID != nil && !isSimulatorEnvironment()
+      )
+      result(nil)
+    case "stopCallTone":
+      let args = call.arguments as? [String: Any] ?? [:]
+      IsometrikCallTonePlayer.shared.stop(restoreSession: args["restoreAudioMode"] as? Bool ?? false)
+      result(nil)
+    case "startOngoingCallService", "stopOngoingCallService":
+      // Android only: iOS keeps call audio alive through CallKit + the `voip` / `audio` background modes.
+      result(nil)
     case "getIosPushKitDiagnostics":
       let rows = IsometrikPushKitDiagnosticsStore.read()
       result(Self.sanitizeForStandardMessageCodec(rows))
@@ -343,9 +394,13 @@ public class IsometrikFlutterCallPlugin: NSObject, FlutterPlugin, FlutterStreamH
       return
     }
     let connectedCallId = callIdForAction(uuid: outgoingCallUUID ?? activeCallUUID)
-    if !isSimulatorEnvironment() {
-      if let uuid = outgoingCallUUID ?? activeCallUUID {
+    if let uuid = outgoingCallUUID ?? activeCallUUID {
+      if !isSimulatorEnvironment() {
         provider.reportOutgoingCall(with: uuid, connectedAt: Date())
+      }
+      if callConnectedAt[uuid] == nil {
+        callConnectedAt[uuid] = Date()
+        recordCallEvent("outgoing_connected", uuid: uuid)
       }
     }
     outgoingCallUUID = nil
@@ -358,13 +413,12 @@ public class IsometrikFlutterCallPlugin: NSObject, FlutterPlugin, FlutterStreamH
     cancelScheduledHangup()
     let work = DispatchWorkItem { [weak self] in
       guard let self else { return }
-      if let uuid = self.outgoingCallUUID ?? self.activeCallUUID {
-        self.endCall(uuid: uuid) {
-          self.sendEvent(type: "scheduledHangupFired", payload: [:])
-        }
-      } else {
-        self.sendEvent(type: "scheduledHangupFired", payload: [:])
+      // Nobody answered: the ringing incoming call (shows as missed in
+      // Recents) or the outgoing call still dialling.
+      if let uuid = self.ringingIncomingUUID ?? self.outgoingCallUUID ?? self.activeCallUUID {
+        self.reportCallEnded(uuid: uuid, reason: .unanswered, reasonName: "unanswered")
       }
+      self.sendEvent(type: "scheduledHangupFired", payload: [:])
     }
     hangupWorkItem = work
     DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
@@ -394,35 +448,113 @@ public class IsometrikFlutterCallPlugin: NSObject, FlutterPlugin, FlutterStreamH
   }
 
   private func endCall(uuid: UUID, completion: (() -> Void)? = nil) {
-    IsometrikVoipAudioCoordinator.shared.endCall()
     let endedCallId = callIdForAction(uuid: uuid)
     if isSimulatorEnvironment() {
-      _ = uuid
-      sendEvent(type: "callEnded", payload: ["callId": endedCallId as Any])
-      callIdByUUID[uuid] = nil
-      activeCallUUID = nil
-      activeCallId = nil
-      outgoingCallUUID = nil
+      if activeCallUUID == uuid {
+        IsometrikVoipAudioCoordinator.shared.endCall()
+      }
+      recordCallEnded(uuid: uuid, reasonName: "local")
+      clearCallState(uuid: uuid)
+      sendEvent(type: "callEnded", payload: ["callId": endedCallId as Any, "reason": "local"])
       completion?()
       return
     }
     let action = CXEndCallAction(call: uuid)
     let transaction = CXTransaction(action: action)
     callController.request(transaction) { [weak self] error in
-      if error != nil {
-        self?.provider.reportCall(with: uuid, endedAt: Date(), reason: .remoteEnded)
+      guard let self else {
+        completion?()
+        return
       }
-      self?.sendEvent(type: "callEnded", payload: ["callId": endedCallId as Any])
-      self?.callIdByUUID[uuid] = nil
-      if self?.activeCallUUID == uuid {
-        self?.activeCallUUID = nil
-        self?.activeCallId = nil
-      }
-      if self?.outgoingCallUUID == uuid {
-        self?.outgoingCallUUID = nil
+      // Success: `perform CXEndCallAction` already emitted `callEnded` —
+      // emitting again here made Dart process every local hang-up twice.
+      if let error {
+        NSLog("[ISMCall] CXEndCallAction failed (\(error.localizedDescription)); reporting end")
+        self.provider.reportCall(with: uuid, endedAt: Date(), reason: .failed)
+        self.recordCallEnded(uuid: uuid, reasonName: "local")
+        self.clearCallState(uuid: uuid)
+        self.sendEvent(type: "callEnded", payload: ["callId": endedCallId as Any, "reason": "local"])
       }
       completion?()
     }
+  }
+
+  /// Ends [uuid] on behalf of the system (not a user action) with a CallKit
+  /// reason, so Recents shows it correctly (missed, answered elsewhere, …).
+  private func reportCallEnded(uuid: UUID, reason: CXCallEndedReason, reasonName: String) {
+    let endedCallId = callIdForAction(uuid: uuid)
+    if activeCallUUID == uuid {
+      IsometrikVoipAudioCoordinator.shared.endCall()
+    }
+    if !isSimulatorEnvironment() {
+      provider.reportCall(with: uuid, endedAt: Date(), reason: reason)
+    }
+    recordCallEnded(uuid: uuid, reasonName: reasonName)
+    clearCallState(uuid: uuid)
+    sendEvent(type: "callEnded", payload: ["callId": endedCallId as Any, "reason": reasonName])
+  }
+
+  /// Forgets [uuid]. When another call remains (call waiting), it becomes
+  /// the active one so mute / end still reach a live call.
+  private func clearCallState(uuid: UUID) {
+    callIdByUUID[uuid] = nil
+    callStartedAt[uuid] = nil
+    callConnectedAt[uuid] = nil
+    outgoingCallUUIDs.remove(uuid)
+    if ringingIncomingUUID == uuid { ringingIncomingUUID = nil }
+    if outgoingCallUUID == uuid { outgoingCallUUID = nil }
+    if activeCallUUID == uuid {
+      activeCallUUID = nil
+      activeCallId = nil
+      if let (remaining, remainingId) = callIdByUUID.first(where: { $0.key != ringingIncomingUUID }) {
+        activeCallUUID = remaining
+        activeCallId = remainingId
+      }
+    }
+    if callIdByUUID.isEmpty {
+      lastCallKitIncomingDisplayName = nil
+    }
+  }
+
+  private static func endedReason(from raw: String) -> CXCallEndedReason? {
+    switch raw {
+    case "remoteEnded": return .remoteEnded
+    case "unanswered": return .unanswered
+    case "answeredElsewhere": return .answeredElsewhere
+    case "declinedElsewhere": return .declinedElsewhere
+    case "failed": return .failed
+    default: return nil
+    }
+  }
+
+  // MARK: Call event diagnostics (same store as PushKit rows)
+
+  private func recordCallEvent(_ event: String, uuid: UUID, extra: [String: Any] = [:]) {
+    var row: [String: Any] = [
+      "ts": IsometrikPushKitDiagnosticsStore.nowIso8601(),
+      "incomingPath": "call_event",
+      "event": event,
+      "direction": outgoingCallUUIDs.contains(uuid) ? "outgoing" : "incoming",
+      "callId": callIdForAction(uuid: uuid) ?? "",
+    ]
+    for (k, v) in extra { row[k] = v }
+    IsometrikPushKitDiagnosticsStore.append(
+      record: Self.sanitizeForStandardMessageCodec(row) as? [String: Any] ?? row
+    )
+  }
+
+  private func recordCallEnded(uuid: UUID, reasonName: String) {
+    let now = Date()
+    var extra: [String: Any] = ["reason": reasonName]
+    if let connected = callConnectedAt[uuid] {
+      extra["durationSec"] = Int(now.timeIntervalSince(connected))
+    } else {
+      extra["connected"] = false
+    }
+    if let started = callStartedAt[uuid] {
+      extra["sinceStartSec"] = Int(now.timeIntervalSince(started))
+    }
+    recordCallEvent("ended", uuid: uuid, extra: extra)
   }
 
   /// Registers once on the **main queue** so CallKit-facing delegate work stays main-aligned.
@@ -505,11 +637,22 @@ public class IsometrikFlutterCallPlugin: NSObject, FlutterPlugin, FlutterStreamH
         result(FlutterError(code: "callkit_error", message: error.localizedDescription, details: nil))
         return
       }
-      self?.activeCallUUID = uuid
-      self?.activeCallId = callId
-      self?.activeCallHasVideo = hasVideo
-      self?.rememberIncomingCallKitDisplayName(callerName)
-      self?.sendEvent(type: "incomingCallReported", payload: [
+      guard let self else {
+        result(nil)
+        return
+      }
+      // Call waiting: keep the call in progress as the active one until
+      // this call is answered (same rule as the PushKit path).
+      if self.activeCallUUID == nil {
+        self.activeCallUUID = uuid
+        self.activeCallId = callId
+        self.activeCallHasVideo = hasVideo
+      }
+      self.ringingIncomingUUID = uuid
+      self.callStartedAt[uuid] = Date()
+      self.incomingHasVideo[uuid] = hasVideo
+      self.rememberIncomingCallKitDisplayName(callerName)
+      self.sendEvent(type: "incomingCallReported", payload: [
         "callId": callId,
         "callerName": callerName,
         "hasVideo": hasVideo,
@@ -556,6 +699,8 @@ public class IsometrikFlutterCallPlugin: NSObject, FlutterPlugin, FlutterStreamH
       callIdByUUID[uuid] = callId
       activeCallUUID = uuid
       outgoingCallUUID = uuid
+      outgoingCallUUIDs.insert(uuid)
+      callStartedAt[uuid] = Date()
       activeCallId = callId
       activeCallHasVideo = hasVideo
       lastCallKitIncomingDisplayName = nil
@@ -580,13 +725,26 @@ public class IsometrikFlutterCallPlugin: NSObject, FlutterPlugin, FlutterStreamH
         result(FlutterError(code: "callkit_error", message: error.localizedDescription, details: nil))
         return
       }
-      self?.provider.reportOutgoingCall(with: uuid, startedConnectingAt: Date())
-      self?.lastCallKitIncomingDisplayName = nil
-      self?.activeCallUUID = uuid
-      self?.outgoingCallUUID = uuid
-      self?.activeCallId = callId
-      self?.activeCallHasVideo = hasVideo
-      self?.sendEvent(type: "outgoingCallStarted", payload: [
+      guard let self else {
+        result(nil)
+        return
+      }
+      self.provider.reportOutgoingCall(with: uuid, startedConnectingAt: Date())
+      // Name + video flag for the CallKit screen and the Recents entry.
+      let update = CXCallUpdate()
+      update.remoteHandle = handle
+      update.localizedCallerName = calleeName
+      update.hasVideo = hasVideo
+      self.provider.reportCall(with: uuid, updated: update)
+      self.lastCallKitIncomingDisplayName = nil
+      self.activeCallUUID = uuid
+      self.outgoingCallUUID = uuid
+      self.outgoingCallUUIDs.insert(uuid)
+      self.callStartedAt[uuid] = Date()
+      self.activeCallId = callId
+      self.activeCallHasVideo = hasVideo
+      self.recordCallEvent("outgoing_started", uuid: uuid, extra: ["hasVideo": hasVideo])
+      self.sendEvent(type: "outgoingCallStarted", payload: [
         "callId": callId,
         "calleeName": calleeName,
         "hasVideo": hasVideo,
@@ -596,9 +754,25 @@ public class IsometrikFlutterCallPlugin: NSObject, FlutterPlugin, FlutterStreamH
     }
   }
 
-  private func endCurrentCall(result: @escaping FlutterResult) {
-    cancelScheduledHangup()
-    guard let uuid = activeCallUUID else {
+  /// [callId] picks the call (call waiting); nil = the active call.
+  /// [reason] other than `local` reports the end to CallKit with that reason
+  /// instead of a user hang-up.
+  private func endCurrentCall(callId: String?, reason: String, result: @escaping FlutterResult) {
+    let target: UUID?
+    if let callId, !callId.isEmpty {
+      target = callIdByUUID.first(where: { $0.value == callId })?.key
+    } else {
+      target = activeCallUUID
+    }
+    guard let uuid = target else {
+      result(nil)
+      return
+    }
+    if uuid == activeCallUUID || uuid == ringingIncomingUUID || uuid == outgoingCallUUID {
+      cancelScheduledHangup()
+    }
+    if let cxReason = Self.endedReason(from: reason) {
+      reportCallEnded(uuid: uuid, reason: cxReason, reasonName: reason)
       result(nil)
       return
     }
@@ -1012,7 +1186,11 @@ public class IsometrikFlutterCallPlugin: NSObject, FlutterPlugin, FlutterStreamH
       if shouldTakeActiveSlot {
         self.activeCallUUID = uuid
         self.activeCallId = callId
+        self.activeCallHasVideo = hasVideo
       }
+      self.ringingIncomingUUID = uuid
+      self.callStartedAt[uuid] = Date()
+      self.incomingHasVideo[uuid] = hasVideo
       self.nativeCallKitReported = true
       self.rememberIncomingCallKitDisplayName(callerName)
 
@@ -1141,8 +1319,14 @@ extension IsometrikFlutterCallPlugin: CXProviderDelegate {
     activeCallUUID = nil
     activeCallId = nil
     outgoingCallUUID = nil
+    ringingIncomingUUID = nil
+    callStartedAt.removeAll()
+    callConnectedAt.removeAll()
+    outgoingCallUUIDs.removeAll()
+    incomingHasVideo.removeAll()
     activeCallHasVideo = false
     lastCallKitIncomingDisplayName = nil
+    IsometrikCallTonePlayer.shared.stop(restoreSession: true)
     sendEvent(type: "providerReset", payload: [:])
   }
 
@@ -1150,6 +1334,12 @@ extension IsometrikFlutterCallPlugin: CXProviderDelegate {
     let answeredCallId = callIdForAction(uuid: action.callUUID)
     activeCallUUID = action.callUUID
     activeCallId = answeredCallId
+    if let video = incomingHasVideo.removeValue(forKey: action.callUUID) {
+      activeCallHasVideo = video
+    }
+    if ringingIncomingUUID == action.callUUID { ringingIncomingUUID = nil }
+    callConnectedAt[action.callUUID] = Date()
+    recordCallEvent("answered", uuid: action.callUUID, extra: ["hasVideo": activeCallHasVideo])
     sendEvent(type: "callAnswered", payload: [
       "callId": answeredCallId as Any,
       "hasVideo": activeCallHasVideo,
@@ -1163,21 +1353,18 @@ extension IsometrikFlutterCallPlugin: CXProviderDelegate {
     )
   }
 
+  /// Hang-up / decline from the CallKit UI, or a local end requested by Dart.
   public func provider(_ provider: CXProvider, perform action: CXEndCallAction) {
-    IsometrikVoipAudioCoordinator.shared.endCall()
-    let endedCallId = callIdForAction(uuid: action.callUUID)
-    sendEvent(type: "callEnded", payload: ["callId": endedCallId as Any])
-    callIdByUUID[action.callUUID] = nil
-    if callIdByUUID.isEmpty {
-      lastCallKitIncomingDisplayName = nil
+    let uuid = action.callUUID
+    // Ending a waiting call must not tear down the call in progress.
+    if activeCallUUID == uuid {
+      IsometrikVoipAudioCoordinator.shared.endCall()
     }
-    if activeCallUUID == action.callUUID {
-      activeCallUUID = nil
-      activeCallId = nil
-    }
-    if outgoingCallUUID == action.callUUID {
-      outgoingCallUUID = nil
-    }
+    let endedCallId = callIdForAction(uuid: uuid)
+    recordCallEnded(uuid: uuid, reasonName: "local")
+    clearCallState(uuid: uuid)
+    incomingHasVideo[uuid] = nil
+    sendEvent(type: "callEnded", payload: ["callId": endedCallId as Any, "reason": "local"])
     action.fulfill()
   }
 
@@ -1211,9 +1398,12 @@ extension IsometrikFlutterCallPlugin: CXProviderDelegate {
     sendEvent(type: "callAudioSessionActivated", payload: [
       "reason": "callKit",
     ])
+    // A ringback requested before activation starts now.
+    IsometrikCallTonePlayer.shared.callKitAudioDidActivate()
   }
 
   public func provider(_ provider: CXProvider, didDeactivate audioSession: AVAudioSession) {
+    IsometrikCallTonePlayer.shared.callKitAudioDidDeactivate()
     RTCAudioSession.sharedInstance().audioSessionDidDeactivate(audioSession)
   }
 }

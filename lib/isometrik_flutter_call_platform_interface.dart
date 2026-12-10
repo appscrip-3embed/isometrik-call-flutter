@@ -63,8 +63,50 @@ abstract class IsometrikFlutterCallPlatform extends PlatformInterface {
     throw UnimplementedError('startOutgoingCall() has not been implemented.');
   }
 
-  Future<void> endCurrentCall({String? callId}) {
+  /// Ends the native call. [reason] is one of `local`, `remoteEnded`,
+  /// `unanswered`, `answeredElsewhere`, `declinedElsewhere`, `failed`; iOS
+  /// passes it to CallKit so Recents shows missed / answered-elsewhere calls
+  /// correctly.
+  Future<void> endCurrentCall({String? callId, String reason = 'local'}) {
     throw UnimplementedError('endCurrentCall() has not been implemented.');
+  }
+
+  /// Plays a call progress tone: `ringback` (loops until [stopCallTone]),
+  /// `busy` or `ended` (one-shot). [speaker] routes it to the loudspeaker.
+  Future<void> startCallTone({required String tone, bool speaker = false}) {
+    throw UnimplementedError('startCallTone() has not been implemented.');
+  }
+
+  /// Stops [startCallTone]. iOS: [restoreAudioMode] puts back the audio
+  /// session category the tone player replaced when no CallKit call owned
+  /// the session (pass `true` only when the call never connected — LiveKit
+  /// owns the session once it does). Android tones never change the audio
+  /// mode, so it is ignored there.
+  Future<void> stopCallTone({bool restoreAudioMode = false}) {
+    throw UnimplementedError('stopCallTone() has not been implemented.');
+  }
+
+  /// Android: "Ongoing call" foreground service so the microphone keeps
+  /// working in the background (the camera pauses there). Its notification
+  /// has a "Hang up" action, delivered as an `ongoingCallHangUp` event with
+  /// [callId]. Calling it again updates the notification. No-op on iOS, where
+  /// CallKit and the `voip` + `audio` background modes cover this.
+  Future<void> startOngoingCallService({
+    required String title,
+    required bool hasVideo,
+    int? connectedAtMillis,
+    String? callId,
+  }) {
+    throw UnimplementedError(
+      'startOngoingCallService() has not been implemented.',
+    );
+  }
+
+  /// Stops [startOngoingCallService]. Safe to call when idle.
+  Future<void> stopOngoingCallService() {
+    throw UnimplementedError(
+      'stopOngoingCallService() has not been implemented.',
+    );
   }
 
   Future<void> setMute(bool isMuted) {

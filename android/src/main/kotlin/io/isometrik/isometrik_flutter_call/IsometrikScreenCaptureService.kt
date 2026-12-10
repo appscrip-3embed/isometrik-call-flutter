@@ -68,10 +68,9 @@ class IsometrikScreenCaptureService : Service() {
             manager?.createNotificationChannel(
                 NotificationChannel(
                     CHANNEL_ID,
-                    "Screen sharing",
+                    IsometrikNativeStrings.screenSharingTitle,
                     NotificationManager.IMPORTANCE_LOW,
                 ).apply {
-                    description = "Shown while your screen is shared in a call"
                     setShowBadge(false)
                 },
             )
@@ -91,8 +90,8 @@ class IsometrikScreenCaptureService : Service() {
             ?: android.R.drawable.ic_menu_share
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(icon)
-            .setContentTitle("Sharing your screen")
-            .setContentText("Your screen is visible to others in the call")
+            .setContentTitle(IsometrikNativeStrings.screenSharingTitle)
+            .setContentText(IsometrikNativeStrings.screenSharingText)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setCategory(NotificationCompat.CATEGORY_CALL)

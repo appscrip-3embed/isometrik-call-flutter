@@ -78,6 +78,16 @@ class _SettingsPageState extends State<SettingsPage> {
           ),
           const Divider(height: 32),
           const Text(
+            'Recent calls',
+            style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+          ),
+          if (c.recentCalls.isEmpty)
+            const ListTile(subtitle: Text('Calls you make or receive appear here'))
+          else
+            for (final IsometrikCallLogEntry e in c.recentCalls.take(10))
+              _CallLogTile(entry: e),
+          const Divider(height: 32),
+          const Text(
             'Connections',
             style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
           ),
@@ -299,6 +309,41 @@ class _SettingsPageState extends State<SettingsPage> {
                   ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+/// One [IsometrikCallLogEntry] from `IsometrikCallSdk.callLog`.
+class _CallLogTile extends StatelessWidget {
+  const _CallLogTile({required this.entry});
+
+  final IsometrikCallLogEntry entry;
+
+  @override
+  Widget build(BuildContext context) {
+    final missed = entry.isMissed;
+    final icon = switch (entry.direction) {
+      IsometrikCallDirection.outgoing => Icons.call_made,
+      IsometrikCallDirection.incoming =>
+        missed ? Icons.call_missed : Icons.call_received,
+    };
+    final kind = entry.isGroup
+        ? 'Group'
+        : entry.isVideo
+        ? 'Video'
+        : 'Voice';
+    final detail = entry.wasConnected
+        ? IsometrikCallController.formatDuration(entry.duration)
+        : entry.endReason.name;
+    return ListTile(
+      dense: true,
+      leading: Icon(icon, color: missed ? Colors.red : null),
+      title: Text(entry.peerName ?? entry.meetingId),
+      subtitle: Text('$kind · $detail'),
+      trailing: Text(
+        TimeOfDay.fromDateTime(entry.startedAt).format(context),
+        style: Theme.of(context).textTheme.bodySmall,
       ),
     );
   }

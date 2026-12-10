@@ -95,6 +95,24 @@ String get kDemoStreamingUrl =>
 bool get kDemoHttpLogFullSecrets =>
     _envBool('DEMO_HTTP_LOG_FULL_SECRETS', fallback: false);
 
+/// How a voice call becomes a video call: `requestApproval` (default — the
+/// other person accepts, like WhatsApp), `direct` (camera just turns on, like
+/// Teams) or `disabled`. Set `DEMO_VIDEO_UPGRADE_MODE` in `.env` to try each.
+IsometrikVideoUpgradeMode get kDemoVideoUpgradeMode {
+  final raw = dotenv.env['DEMO_VIDEO_UPGRADE_MODE']?.trim();
+  return IsometrikVideoUpgradeMode.values.firstWhere(
+    (IsometrikVideoUpgradeMode m) => m.name == raw,
+    orElse: () => IsometrikVideoUpgradeMode.requestApproval,
+  );
+}
+
+/// Call screen look shared by every page that opens a call. The SDK default
+/// is a dark WhatsApp-style theme; override any colour, radius or font here,
+/// or build one from your app's colours with [IsometrikCallTheme.fromColorScheme].
+const IsometrikCallPageConfig kDemoCallPageConfig = IsometrikCallPageConfig(
+  theme: IsometrikCallTheme(),
+);
+
 /// Full SDK bootstrap used by [ExampleAppController] (`usesPushKit: false` matches Swift Example).
 IsometrikCallConfiguration get kDemoIsometrikCallConfiguration =>
     IsometrikCallConfiguration(
@@ -110,5 +128,5 @@ IsometrikCallConfiguration get kDemoIsometrikCallConfiguration =>
       mqttPort: kDemoMqttPort,
       callHangupTimeOnNoAnswerSeconds: 60,
       streamingUrl: kDemoStreamingUrl,
-      videoCallOption: true,
+      videoUpgradeMode: kDemoVideoUpgradeMode,
     );

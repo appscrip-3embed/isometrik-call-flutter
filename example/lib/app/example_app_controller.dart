@@ -50,6 +50,18 @@ class ExampleAppController extends ChangeNotifier {
 
   bool loginBusy = false;
 
+  /// Newest first: every call the SDK finished (outgoing, incoming, missed).
+  final List<IsometrikCallLogEntry> recentCalls = <IsometrikCallLogEntry>[];
+  StreamSubscription<IsometrikCallLogEntry>? _callLogSub;
+
+  void _listenToCallLog() {
+    _callLogSub ??= sdk.callLog.listen((IsometrikCallLogEntry entry) {
+      recentCalls.insert(0, entry);
+      if (recentCalls.length > 50) recentCalls.removeLast();
+      notifyListeners();
+    });
+  }
+
   void _logApi(String line) {
     debugPrint('[Isometrik HTTP] $line');
     final stamp = DateTime.now().toIso8601String();
@@ -127,6 +139,7 @@ class ExampleAppController extends ChangeNotifier {
       apiDebugLog: _logApi,
       apiDebugLogIncludeSecrets: kDemoHttpLogFullSecrets,
     );
+    _listenToCallLog();
     sdkReady = true;
   }
 
@@ -200,7 +213,7 @@ class ExampleAppController extends ChangeNotifier {
           MaterialPageRoute<void>(
             builder: (_) => IsometrikCallPage(
               controller: controller,
-              config: const IsometrikCallPageConfig(showMeetingIdDebug: true),
+              config: kDemoCallPageConfig,
             ),
           ),
         );
@@ -285,17 +298,6 @@ class ExampleAppController extends ChangeNotifier {
     }
   }
 
-  Future<IsometrikMeeting?> joinMeetingAndStartNative(String meetingId) async {
-    final r = await sdk.joinMeeting(meetingId: meetingId);
-    switch (r) {
-      case IsometrikSuccess(:final data):
-        return data;
-      case IsometrikFailure(:final error):
-        _logApi('joinMeeting failed: $error');
-        return null;
-    }
-  }
-
   /// Swift `ISMCallMeetingViewModel.fetchUsers(searchTag:)`.
   Future<List<IsometrikDirectoryUser>> searchUsers(String searchTag) async {
     final r = await sdk.auth.fetchUsers(searchTag: searchTag);
@@ -308,27 +310,9 @@ class ExampleAppController extends ChangeNotifier {
     }
   }
 
-  Future<IsometrikMeeting?> createMeetingWithMembers({
-    required List<String> memberIds,
-    required String meetingTitle,
-    required IsometrikLiveCallType callType,
-  }) async {
-    final r = await sdk.createMeetingWithMembers(
-      memberIds: memberIds,
-      meetingDescription: meetingTitle,
-      callType: callType,
-    );
-    switch (r) {
-      case IsometrikSuccess(:final data):
-        return data;
-      case IsometrikFailure(:final error):
-        _logApi('createMeetingWithMembers failed: $error');
-        return null;
-    }
-  }
-
   @override
   void dispose() {
+    unawaited(_callLogSub?.cancel());
     unawaited(sdk.dispose());
     super.dispose();
   }

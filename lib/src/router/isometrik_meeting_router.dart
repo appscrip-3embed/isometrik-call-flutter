@@ -93,6 +93,13 @@ final class IsometrikRoutedVideoUpgradeAccepted
   const IsometrikRoutedVideoUpgradeAccepted({required super.meeting});
 }
 
+/// Sub-message `requestToSwitchToVideoCallCancelled` — the requester withdrew
+/// (or their request timed out) before it was answered.
+final class IsometrikRoutedVideoUpgradeCancelled
+    extends IsometrikRoutedMeetingEvent {
+  const IsometrikRoutedVideoUpgradeCancelled({required super.meeting});
+}
+
 /// No event produced (conditions not met) or unknown `action` — useful for logging only.
 final class IsometrikRoutedIgnored extends IsometrikRoutedMeetingEvent {
   const IsometrikRoutedIgnored({required super.meeting, this.reason});
@@ -266,6 +273,9 @@ class IsometrikMeetingRouter {
           IsometrikRoutedVideoUpgradeAccepted(meeting: meeting),
         ];
       case IsometrikPublishMessage.requestToSwitchToVideoCallCancelled:
+        return <IsometrikRoutedMeetingEvent>[
+          IsometrikRoutedVideoUpgradeCancelled(meeting: meeting),
+        ];
       case IsometrikPublishMessage.unknown:
         return <IsometrikRoutedMeetingEvent>[
           IsometrikRoutedIgnored(

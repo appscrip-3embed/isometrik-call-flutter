@@ -5,12 +5,16 @@ import 'dart:ui';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:livekit_client/livekit_client.dart';
 
 import '../api/isometrik_api_error.dart';
 import '../models/models.dart';
+import '../utils/isometrik_log.dart';
 import 'initials.dart';
 import 'isometrik_call_controller.dart';
+import 'isometrik_call_theme.dart';
+import 'participant_grid.dart';
 
 part 'add_people_sheet.dart';
 part 'audio_route_menu.dart';
@@ -26,8 +30,15 @@ const Size _kMinimizedWindowSize = Size(124, 176);
 /// callbacks while keeping the rest of the default UI.
 class IsometrikCallPageConfig {
   const IsometrikCallPageConfig({
+    this.theme,
+    this.strings,
     this.backgroundColor = Colors.black,
-    this.showEncryptionLabel = true,
+    @Deprecated(
+      'Not shown: the SDK cannot guarantee end-to-end encryption. '
+      'Use headerBuilder for your own label.',
+    )
+    this.showEncryptionLabel = false,
+    @Deprecated('Not shown. Use headerBuilder for your own label.')
     this.encryptionLabelText = 'End-to-end encrypted',
     this.showVideoUpgradeButton = true,
     this.showScreenShareButton = true,
@@ -35,6 +46,7 @@ class IsometrikCallPageConfig {
     this.localAvatarUrl,
     this.cameraOffBackgroundColor,
     this.cameraOffAccentColor,
+    @Deprecated('Not shown. Log IsometrikCallController.meetingId instead.')
     this.showMeetingIdDebug = false,
     this.autoPopOnEnded = true,
     this.autoPopDelay = const Duration(seconds: 2),
@@ -55,13 +67,22 @@ class IsometrikCallPageConfig {
     this.showAudioRoutePicker = true,
   });
 
+  /// Colors, font, shapes. Defaults to [IsometrikCallTheme] (dark).
+  final IsometrikCallTheme? theme;
+
+  /// Every label on the call screen. Defaults to [IsometrikCallStrings]
+  /// (English).
+  final IsometrikCallStrings? strings;
+
+  /// Behind the call content while it loads.
   final Color backgroundColor;
 
-  /// Show the "End-to-end encrypted" label in the header.
   final bool showEncryptionLabel;
   final String encryptionLabelText;
 
-  /// Show the "Request video call" button when audio-only and connected.
+  /// Show the camera button on audio calls. What it does follows
+  /// `IsometrikCallConfiguration.videoUpgradeMode` (ask first / turn on
+  /// straight away); it is never shown when that mode is `disabled`.
   final bool showVideoUpgradeButton;
 
   /// Show the screen-share button in the default control bar (Android / iOS).
@@ -83,18 +104,19 @@ class IsometrikCallPageConfig {
   /// theme's `colorScheme.primary`.
   final Color? cameraOffAccentColor;
 
-  /// Show the raw meetingId below the peer name (debug / diagnostics).
   final bool showMeetingIdDebug;
 
   /// Auto-pop this route after the call ends.
   final bool autoPopOnEnded;
   final Duration autoPopDelay;
 
-  /// Replace the default header row. Return `null` to fall back to default.
+  /// Replace the title / status block at the top of the screen. Read the
+  /// theme with [IsometrikCallThemeScope.of]; bind a timer to
+  /// [IsometrikCallController.callDuration].
   final Widget Function(BuildContext context, IsometrikCallController ctrl)?
   headerBuilder;
 
-  /// Replace the default avatar circle. Return `null` to fall back to default.
+  /// Replace the big avatar of 1:1 audio calls.
   final Widget Function(BuildContext context, IsometrikCallController ctrl)?
   avatarBuilder;
 
@@ -120,8 +142,15 @@ class IsometrikCallPageConfig {
   )?
   videoUpgradeRequestBuilder;
 
+  /// Merged over [IsometrikCallTheme.statusStyle] for "Calling…" / timer.
   final TextStyle? statusTextStyle;
+
+  /// Merged over [IsometrikCallTheme.titleStyle] for the call title.
   final TextStyle? peerNameTextStyle;
+
+  IsometrikCallTheme get resolvedTheme => theme ?? const IsometrikCallTheme();
+  IsometrikCallStrings get resolvedStrings =>
+      strings ?? const IsometrikCallStrings();
 
   /// Fires after the call ends (and after auto-pop if enabled).
   final VoidCallback? onCallEnded;
@@ -297,6 +326,12 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
 
   IsometrikCallController get _ctrl => widget.controller;
   IsometrikCallPageConfig get _cfg => widget.config;
+  IsometrikCallTheme get _theme => _cfg.resolvedTheme;
+  IsometrikCallStrings get _str => _cfg.resolvedStrings;
+
+  StreamSubscription<IsometrikCallNotice>? _noticeSub;
+  String? _noticeText;
+  Timer? _noticeTimer;
 
   /// 1:1 with a single remote: label that tile with the host-provided peer.
   /// Never in a group call — there [IsometrikCallController.peerName] is the
@@ -324,11 +359,23 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
 
   VideoTrack? _localPreviewTrack;
 
+  /// Camera preview while a video call is still dialling. Never on audio
+  /// calls: the camera must not turn on unless the user asked for video.
   Future<void> initLocalCamera() async {
+    if (!_ctrl.hasVideo || !_ctrl.isLocalVideoEnabled) return;
     // Only create a preview track if not yet connected to a LiveKit room.
-    if (_ctrl.liveKit.currentRoom != null) return;
-    final track = await LocalVideoTrack.createCameraTrack();
-    if (!mounted) {
+    if (_ctrl.liveKit.currentRoom != null || _localPreviewTrack != null) {
+      return;
+    }
+    final LocalVideoTrack track;
+    try {
+      track = await LocalVideoTrack.createCameraTrack();
+    } catch (e) {
+      // No camera permission yet / camera busy: the call works without it.
+      IsometrikLog.w('CallPage', 'camera preview unavailable', e);
+      return;
+    }
+    if (!mounted || _ctrl.liveKit.currentRoom != null) {
       // Page was disposed before async gap finished — clean up immediately.
       try {
         await track.stop();
@@ -342,8 +389,10 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
   void _runAction(Future<void> Function() action, {String? label}) {
     unawaited(
       action().catchError((Object error, StackTrace stackTrace) {
-        debugPrint(
-          'IsometrikCallPage action${label != null ? ' [$label]' : ''} failed: $error',
+        IsometrikLog.w(
+          'CallPage',
+          'action${label != null ? ' [$label]' : ''} failed',
+          error,
         );
       }),
     );
@@ -355,8 +404,8 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
     WidgetsBinding.instance.addObserver(this);
     _IsometrikCallViewRegistry.markVisible(_ctrl.meetingId);
     _ctrl.addListener(_onControllerChanged);
-    unawaited(_requestPermissionsOnPageOpen());
-    initLocalCamera();
+    _noticeSub = _ctrl.notices.listen(_onNotice);
+    unawaited(_requestPermissionsOnPageOpen().then((_) => initLocalCamera()));
     // CallKit end while app was backgrounded can open this route already in `ended` state.
     if (_ctrl.status == IsometrikCallStatus.ended) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -378,8 +427,43 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
     WidgetsBinding.instance.removeObserver(this);
     _IsometrikCallViewRegistry.markHidden(_ctrl.meetingId);
     _ctrl.removeListener(_onControllerChanged);
+    unawaited(_noticeSub?.cancel());
+    _noticeTimer?.cancel();
     _disposeLocalPreviewTrack();
     super.dispose();
+  }
+
+  void _onNotice(IsometrikCallNotice notice) {
+    if (!mounted) return;
+    final s = _str;
+    final name = _noticeName(notice);
+    final text = switch (notice.kind) {
+      IsometrikCallNoticeKind.videoRequestDeclined => s.videoRequestDeclined,
+      IsometrikCallNoticeKind.videoRequestTimedOut => s.videoRequestTimedOut,
+      IsometrikCallNoticeKind.participantJoined => s.participantJoined(name),
+      IsometrikCallNoticeKind.participantLeft => s.participantLeft(name),
+      IsometrikCallNoticeKind.inviteeDeclined => s.inviteeDeclined(name),
+    };
+    setState(() => _noticeText = text);
+    _noticeTimer?.cancel();
+    _noticeTimer = Timer(const Duration(milliseconds: 2800), () {
+      if (mounted) setState(() => _noticeText = null);
+    });
+  }
+
+  String _noticeName(IsometrikCallNotice notice) {
+    final id = notice.participantIdentity?.trim() ?? '';
+    return _resolveProfileByIdentity(
+      id,
+      ctrl: _ctrl,
+      cfg: _cfg,
+      fallbackName: () {
+        final raw = notice.participantName?.trim() ?? '';
+        return raw.isNotEmpty && !_MinimizedCallWindowState._looksLikeId(raw)
+            ? raw
+            : _str.participantFallbackName(1);
+      },
+    ).name;
   }
 
   @override
@@ -407,7 +491,8 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
 
     // Once the LiveKit room is established, the standalone preview track is
     // no longer needed. Release it so the camera is not captured twice.
-    if (_localPreviewTrack != null && _ctrl.liveKit.currentRoom != null) {
+    if (_localPreviewTrack != null &&
+        (_ctrl.liveKit.currentRoom != null || !_ctrl.isLocalVideoEnabled)) {
       _disposeLocalPreviewTrack();
     }
 
@@ -587,16 +672,53 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
 
   @override
   Widget build(BuildContext context) {
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: SystemUiOverlayStyle.light,
+      child: IsometrikCallThemeScope.wrap(
+        theme: _theme,
+        strings: _str,
+        child: Builder(builder: _buildPage),
+      ),
+    );
+  }
+
+  Widget _buildPage(BuildContext context) {
+    final theme = _theme;
     final videoReq = _ctrl.videoUpgradeRequest;
     final isEnded = _ctrl.status == IsometrikCallStatus.ended;
     final permissionBlocked = _ctrl.hasMissingPermissions;
     final remoteShare = _ctrl.remoteScreenShare;
-    // A remote screen share is shown even in audio calls.
-    final showVideoLayout = _ctrl.hasVideo || remoteShare != null;
-    // && _ctrl.hasAnyVideoStreaming;
+    final remoteCount =
+        _ctrl.liveKit.currentRoom?.remoteParticipants.length ?? 0;
+    // Video layout as soon as anyone has a camera on — including the other
+    // side of an audio call that turned theirs on.
+    final showVideoLayout =
+        _ctrl.hasVideo || remoteShare != null || _ctrl.hasAnyVideoStreaming;
+    // Group calls (audio or video) share one tile grid once someone joined.
+    final showGrid =
+        remoteShare == null && _ctrl.isMultiParty && remoteCount > 0;
     final mediaPadding = MediaQuery.paddingOf(context);
     final topInset = mediaPadding.top;
     final bottomInset = mediaPadding.bottom;
+
+    final Widget body;
+    if (remoteShare != null) {
+      body = _buildScreenShareBody(
+        key: const ValueKey('screen_share_layout'),
+        share: remoteShare,
+        bottomInset: bottomInset,
+      );
+    } else if (showGrid) {
+      body = _buildGroupBody(
+        key: const ValueKey('group_layout'),
+        topInset: topInset,
+        bottomInset: bottomInset,
+      );
+    } else if (showVideoLayout) {
+      body = _buildVideoCallBody(key: const ValueKey('video_layout'));
+    } else {
+      body = _buildAudioCallBody(key: const ValueKey('audio_layout'));
+    }
 
     return PopScope(
       canPop: _allowNextPop || _ctrl.status == IsometrikCallStatus.ended,
@@ -613,34 +735,30 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
                 duration: const Duration(milliseconds: 280),
                 switchInCurve: Curves.easeOutCubic,
                 switchOutCurve: Curves.easeInCubic,
-                child: remoteShare != null
-                    ? _buildScreenShareBody(
-                        key: const ValueKey('screen_share_layout'),
-                        share: remoteShare,
-                        bottomInset: bottomInset,
-                      )
-                    : showVideoLayout
-                    ? _buildVideoCallBody(key: const ValueKey('video_layout'))
-                    : _buildAudioCallBody(key: const ValueKey('audio_layout')),
+                child: body,
               ),
             ),
-            Positioned.fill(
-              child: IgnorePointer(
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                      begin: Alignment.topCenter,
-                      end: Alignment.bottomCenter,
-                      colors: <Color>[
-                        Colors.black.withValues(alpha: 0.45),
-                        Colors.transparent,
-                        Colors.black.withValues(alpha: 0.52),
-                      ],
+            // Keeps the header and controls readable on top of video.
+            if (showVideoLayout && !showGrid)
+              Positioned.fill(
+                child: IgnorePointer(
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        stops: const <double>[0, 0.22, 0.75, 1],
+                        colors: <Color>[
+                          Colors.black.withValues(alpha: 0.5),
+                          Colors.transparent,
+                          Colors.transparent,
+                          Colors.black.withValues(alpha: 0.55),
+                        ],
+                      ),
                     ),
                   ),
                 ),
               ),
-            ),
             if (_showIncomingBlur && _ctrl.hasVideo)
               Positioned.fill(
                 child: IgnorePointer(
@@ -654,15 +772,22 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
               ),
             Positioned(
               top: topInset + 12,
-              left: 12,
-              right: 12,
-              child: _buildTopSection(showVideoLayout: showVideoLayout),
+              // Clear of the round buttons in both top corners.
+              left: 64,
+              right: 64,
+              child:
+                  _cfg.headerBuilder?.call(context, _ctrl) ??
+                  _buildTopSection(
+                    showVideoLayout: showVideoLayout,
+                    showGrid: showGrid,
+                  ),
             ),
             Positioned(
               top: topInset + 14,
               left: 14,
               child: _TopOverlayIconButton(
                 icon: Icons.close_fullscreen_rounded,
+                semanticLabel: _str.minimize,
                 onTap: () => unawaited(_minimizeCallView()),
               ),
             ),
@@ -674,15 +799,52 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
                   icon: _ctrl.isMultiParty
                       ? Icons.group_rounded
                       : Icons.person_add_alt_1_rounded,
+                  semanticLabel: _ctrl.isMultiParty
+                      ? _str.participants
+                      : _str.addPeople,
                   onTap: _openParticipants,
                 ),
               ),
+            Positioned(
+              top: topInset + 100,
+              left: 24,
+              right: 24,
+              child: IgnorePointer(
+                child: AnimatedSwitcher(
+                  duration: const Duration(milliseconds: 220),
+                  child: _noticeText == null
+                      ? const SizedBox.shrink()
+                      : _NoticePill(
+                          key: ValueKey<String>(_noticeText!),
+                          text: _noticeText!,
+                        ),
+                ),
+              ),
+            ),
             if (permissionBlocked)
               Positioned(
-                top: 122,
+                top: topInset + 108,
                 left: 12,
                 right: 12,
                 child: _buildPermissionFallbackCard(),
+              ),
+            if (!isEnded &&
+                (_ctrl.isScreenSharing ||
+                    (_ctrl.isVideoUpgradePending && videoReq == null)))
+              Positioned(
+                left: 12,
+                right: 12,
+                bottom: bottomInset + 120,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    if (_ctrl.isVideoUpgradePending && videoReq == null)
+                      _buildVideoUpgradePendingChip(),
+                    if (_ctrl.isScreenSharing && _ctrl.isVideoUpgradePending)
+                      const SizedBox(height: 8),
+                    if (_ctrl.isScreenSharing) _buildLocalScreenShareBanner(),
+                  ],
+                ),
               ),
             if (videoReq != null)
               Positioned.fill(
@@ -696,28 +858,10 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
                     ) ??
                     Center(
                       child: Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 16),
+                        padding: const EdgeInsets.symmetric(horizontal: 24),
                         child: _buildVideoUpgradeBanner(videoReq),
                       ),
                     ),
-              ),
-            // if (_cfg.showVideoUpgradeButton &&
-            //     !_ctrl.hasVideo &&
-            //     _ctrl.status == IsometrikCallStatus.connected &&
-            //     videoReq == null &&
-            //     !permissionBlocked)
-            //   Positioned(
-            //     left: 24,
-            //     right: 24,
-            //     bottom: 138,
-            //     child: _buildVideoUpgradeRequestButton(),
-            //   ),
-            if (_ctrl.isScreenSharing && !isEnded)
-              Positioned(
-                left: 12,
-                right: 12,
-                bottom: bottomInset + 112,
-                child: _buildLocalScreenShareBanner(),
               ),
             Positioned(
               left: 12,
@@ -743,8 +887,12 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
                       });
                     },
                     style: FilledButton.styleFrom(
-                      backgroundColor: _cfg.unblurButtonBackgroundColor,
-                      foregroundColor: _cfg.unblurButtonForegroundColor,
+                      backgroundColor:
+                          _cfg.unblurButtonBackgroundColor ??
+                          theme.surfaceColor,
+                      foregroundColor:
+                          _cfg.unblurButtonForegroundColor ??
+                          theme.onSurfaceColor,
                     ),
                     icon: const Icon(Icons.visibility_rounded),
                     label: Text(_cfg.unblurButtonText),
@@ -761,61 +909,99 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
   // Default sub-widgets
   // ---------------------------------------------------------------------------
 
+  BoxDecoration get _backgroundDecoration => BoxDecoration(
+    gradient: LinearGradient(
+      begin: Alignment.topCenter,
+      end: Alignment.bottomCenter,
+      colors: switch (_theme.backgroundGradient) {
+        final List<Color> c when c.length >= 2 => c,
+        final List<Color> c when c.length == 1 => <Color>[c.first, c.first],
+        _ => <Color>[_cfg.backgroundColor, _cfg.backgroundColor],
+      },
+    ),
+  );
+
   Widget _buildAudioCallBody({Key? key}) {
-    return Container(
+    return DecoratedBox(
       key: key,
-      decoration: BoxDecoration(
-        gradient: LinearGradient(
-          begin: Alignment.topCenter,
-          end: Alignment.bottomCenter,
-          colors: <Color>[
-            const Color(0xFF05070D),
-            const Color(0xFF0D1019),
-            const Color(0xFF141A23),
-          ],
+      decoration: _backgroundDecoration,
+      child: Center(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 24),
+          child:
+              _cfg.avatarBuilder?.call(context, _ctrl) ?? _buildDefaultAvatar(),
         ),
       ),
-      child: Stack(
-        children: <Widget>[
-          Positioned.fill(
-            child: Opacity(
-              opacity: 0.08,
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  gradient: RadialGradient(
-                    center: Alignment.topRight,
-                    radius: 1.2,
-                    colors: <Color>[
-                      Colors.white.withValues(alpha: 0.24),
-                      Colors.transparent,
-                    ],
-                  ),
-                ),
+    );
+  }
+
+  /// Group call (audio or video): everyone in a tile grid between the header
+  /// and the controls, your own tile last (floating once the grid scrolls).
+  Widget _buildGroupBody({
+    Key? key,
+    required double topInset,
+    required double bottomInset,
+  }) {
+    final theme = _theme;
+    final room = _ctrl.liveKit.currentRoom;
+    final remotes =
+        room?.remoteParticipants.values.toList() ?? <RemoteParticipant>[];
+    final offStyle = _cameraOffStyle(context);
+    final canFlipCamera =
+        _ctrl.status != IsometrikCallStatus.ended &&
+        !_ctrl.hasMissingPermissions &&
+        _ctrl.isLocalVideoEnabled;
+    final localTrack = _ctrl.isLocalVideoEnabled
+        ? _firstVideoTrack(room?.localParticipant)
+        : null;
+    final tiles = <Widget>[
+      for (var i = 0; i < remotes.length; i++)
+        Builder(
+          key: ValueKey<String>('tile_${remotes[i].identity}'),
+          builder: (BuildContext context) {
+            final participant = remotes[i];
+            final profile = _profileFor(participant, i + 1);
+            return _GridTile(
+              label: profile.name,
+              track: _firstVideoTrack(participant),
+              identity: _TileIdentity(
+                name: profile.name,
+                imageUrl: profile.imageUrl,
+                isSpeaking: participant.isSpeaking,
               ),
+              micOff: !participant.isMicrophoneEnabled(),
+              offStyle: offStyle,
+            );
+          },
+        ),
+    ];
+    final self = _GridTile(
+      key: const ValueKey<String>('tile_self'),
+      label: _str.you,
+      track: localTrack,
+      identity: _localIdentity,
+      micOff: _ctrl.isMuted,
+      offStyle: offStyle,
+      action: localTrack == null
+          ? null
+          : _VideoOverlayActionButton(
+              icon: Icons.cameraswitch_rounded,
+              semanticLabel: _str.flipCamera,
+              enabled: canFlipCamera,
+              onTap: () =>
+                  _runAction(_ctrl.flipCamera, label: 'flip_camera_grid'),
             ),
-          ),
-          Center(
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 24),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  _cfg.avatarBuilder?.call(context, _ctrl) ??
-                      _buildDefaultAvatar(),
-                  if (_ctrl.isMultiParty) _buildAudioParticipants(),
-                  // if (_cfg.showMeetingIdDebug) ...<Widget>[
-                  //   const SizedBox(height: 14),
-                  //   Text(
-                  //     _ctrl.meetingId,
-                  //     textAlign: TextAlign.center,
-                  //     style: const TextStyle(color: Colors.white30, fontSize: 11),
-                  //   ),
-                  // ],
-                ],
-              ),
-            ),
-          ),
-        ],
+    );
+    return DecoratedBox(
+      key: key,
+      decoration: _backgroundDecoration,
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(8, topInset + 96, 8, bottomInset + 116),
+        child: IsometrikParticipantGrid(
+          tiles: tiles,
+          pinned: self,
+          spacing: theme.tileSpacing,
+        ),
       ),
     );
   }
@@ -860,49 +1046,27 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
     if (remoteTiles.isEmpty && _ctrl.status != IsometrikCallStatus.connected) {
       return _buildCallingUI(localTrack);
     }
-    if (remoteTiles.length <= 1) {
-      return _buildOneToOneVideoBody(
-        key: key,
-        remoteTile: remoteTiles.isEmpty ? null : remoteTiles.first,
-        localTrack: localTrack,
-      );
-    }
-
-    return _buildGroupVideoBody(
+    // Several remotes use [_buildGroupBody]; this is the 1:1 layout.
+    return _buildOneToOneVideoBody(
       key: key,
-      remoteTiles: remoteTiles,
+      remoteTile: remoteTiles.isEmpty ? null : remoteTiles.first,
       localTrack: localTrack,
     );
   }
 
+  /// Video call still dialling: your camera full screen (or the callee's
+  /// avatar while the camera is off).
   Widget _buildCallingUI(VideoTrack? localTrack) {
     return Stack(
-      fit: StackFit.expand, // ← ensures Stack fills its parent
-      children: [
-        //  Use VideoViewFit.cover directly — no FittedBox wrapper needed
-        Positioned.fill(
-          child: localTrack != null
-              ? VideoTrackRenderer(localTrack, fit: VideoViewFit.cover)
-              : Container(color: Colors.black),
-        ),
-        if (localTrack == null) _buildDefaultAvatar(),
-
-        /// 🌫 Overlay
-        Positioned.fill(
-          child: Container(
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                begin: Alignment.topCenter,
-                end: Alignment.bottomCenter,
-                colors: [
-                  Colors.black.withValues(alpha: 0.4),
-                  Colors.transparent,
-                  Colors.black.withValues(alpha: 0.5),
-                ],
-              ),
-            ),
+      fit: StackFit.expand,
+      children: <Widget>[
+        if (localTrack != null)
+          VideoTrackRenderer(localTrack, fit: VideoViewFit.cover)
+        else
+          DecoratedBox(
+            decoration: _backgroundDecoration,
+            child: _buildDefaultAvatar(),
           ),
-        ),
       ],
     );
   }
@@ -1066,199 +1230,6 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
     );
   }
 
-  Widget _buildGroupVideoBody({
-    Key? key,
-    required List<_ParticipantVideoTileData> remoteTiles,
-    required VideoTrack? localTrack,
-  }) {
-    final canFlipCamera =
-        _ctrl.status != IsometrikCallStatus.ended &&
-        !_ctrl.hasMissingPermissions &&
-        _ctrl.isLocalVideoEnabled;
-    final tiles = <_ParticipantVideoTileData>[
-      ...remoteTiles,
-      _ParticipantVideoTileData(
-        label: '',
-        track: localTrack,
-        name: _selfName,
-        identity: _localIdentity,
-      ),
-    ];
-    final offStyle = _cameraOffStyle(context);
-    return LayoutBuilder(
-      key: key,
-      builder: (BuildContext context, BoxConstraints constraints) {
-        final participantCount = tiles.length;
-        final spacing = 6.0;
-        const tileRadius = 10.0;
-        Widget buildParticipantTile(int index) {
-          final tile = tiles[index];
-          final isLocalTile = index == tiles.length - 1;
-          return DecoratedBox(
-            decoration: BoxDecoration(
-              color: Colors.black,
-              borderRadius: BorderRadius.circular(tileRadius),
-            ),
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(tileRadius),
-              child: Stack(
-                fit: StackFit.expand,
-                children: <Widget>[
-                  _VideoTile(
-                    label: tile.label,
-                    track: tile.track,
-                    name: tile.name,
-                    imageUrl: tile.imageUrl,
-                    borderRadius: tileRadius,
-                    // WhatsApp-like group layout: no name pill overlays on tiles.
-                    showLabelPill: false,
-                    identity: tile.identity,
-                    offStyle: offStyle,
-                    compact: participantCount > 4,
-                  ),
-                  if (isLocalTile)
-                    Positioned(
-                      top: 6,
-                      right: 6,
-                      child: _VideoOverlayActionButton(
-                        icon: Icons.cameraswitch_rounded,
-                        enabled: canFlipCamera,
-                        onTap: () => _runAction(
-                          _ctrl.flipCamera,
-                          label: 'flip_camera_overlay_group',
-                        ),
-                      ),
-                    ),
-                ],
-              ),
-            ),
-          );
-        }
-
-        if (participantCount == 1) {
-          return buildParticipantTile(0);
-        }
-
-        if (participantCount == 2) {
-          return Column(
-            children: <Widget>[
-              Expanded(child: buildParticipantTile(0)),
-              SizedBox(height: spacing),
-              Expanded(child: buildParticipantTile(1)),
-            ],
-          );
-        }
-
-        if (participantCount == 3) {
-          return Column(
-            children: <Widget>[
-              Expanded(
-                child: Row(
-                  children: <Widget>[
-                    Expanded(child: buildParticipantTile(0)),
-                    SizedBox(width: spacing),
-                    Expanded(child: buildParticipantTile(1)),
-                  ],
-                ),
-              ),
-              SizedBox(height: spacing),
-              Expanded(child: buildParticipantTile(2)),
-            ],
-          );
-        }
-
-        if (participantCount == 4) {
-          return Column(
-            children: <Widget>[
-              Expanded(
-                child: Row(
-                  children: <Widget>[
-                    Expanded(child: buildParticipantTile(0)),
-                    SizedBox(width: spacing),
-                    Expanded(child: buildParticipantTile(1)),
-                  ],
-                ),
-              ),
-              SizedBox(height: spacing),
-              Expanded(
-                child: Row(
-                  children: <Widget>[
-                    Expanded(child: buildParticipantTile(2)),
-                    SizedBox(width: spacing),
-                    Expanded(child: buildParticipantTile(3)),
-                  ],
-                ),
-              ),
-            ],
-          );
-        }
-
-        return GridView.builder(
-          itemCount: tiles.length,
-          physics: const BouncingScrollPhysics(),
-          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-            // Keep WhatsApp-like group grid with two columns for all larger rooms.
-            crossAxisCount: 2,
-            mainAxisSpacing: spacing,
-            crossAxisSpacing: spacing,
-            childAspectRatio: 0.82,
-          ),
-          itemBuilder: (BuildContext context, int index) =>
-              buildParticipantTile(index),
-        );
-      },
-    );
-  }
-
-  /// Audio group call: who has joined, as photo / initials + name,
-  /// under the group avatar. Empty until someone joins.
-  Widget _buildAudioParticipants() {
-    final remotes =
-        _ctrl.liveKit.currentRoom?.remoteParticipants.values.toList() ??
-        <RemoteParticipant>[];
-    if (remotes.isEmpty) return const SizedBox.shrink();
-    return Padding(
-      padding: const EdgeInsets.only(top: 40),
-      child: Wrap(
-        alignment: WrapAlignment.center,
-        spacing: 16,
-        runSpacing: 16,
-        children: <Widget>[
-          for (var i = 0; i < remotes.length; i++)
-            Builder(
-              builder: (BuildContext context) {
-                final profile = _profileFor(remotes[i], i + 1);
-                return SizedBox(
-                  width: 64,
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: <Widget>[
-                      _ProfileAvatar(
-                        name: profile.name,
-                        imageUrl: profile.imageUrl,
-                        size: 52,
-                      ),
-                      const SizedBox(height: 6),
-                      Text(
-                        profile.name,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(
-                          color: Colors.white70,
-                          fontSize: 12,
-                        ),
-                      ),
-                    ],
-                  ),
-                );
-              },
-            ),
-        ],
-      ),
-    );
-  }
-
   Widget _buildDefaultAvatar() {
     // Pulsing ring animation for calling/ringing states.
     final showPulse =
@@ -1269,11 +1240,15 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
       child: Stack(
         alignment: Alignment.center,
         children: <Widget>[
-          if (showPulse) _PulsingRing(diameter: 190),
+          if (showPulse)
+            _PulsingRing(
+              diameter: 190,
+              color: _theme.onSurfaceColor.withValues(alpha: 0.24),
+            ),
           _ProfileAvatar(
             name: _ctrl.peerName,
             imageUrl: _ctrl.peerImageUrl,
-            size: 100,
+            size: 112,
           ),
         ],
       ),
@@ -1290,48 +1265,136 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
     label: 'video_upgrade_decline',
   );
 
+  /// "Asha wants to switch to video" — WhatsApp-style ask on a 1:1 audio
+  /// call. Replace with [IsometrikCallPageConfig.videoUpgradeRequestBuilder].
   Widget _buildVideoUpgradeBanner(IsometrikMeeting meeting) {
+    final theme = _theme;
+    final s = _str;
+    final sender = meeting.senderName?.trim() ?? '';
+    final name = sender.isNotEmpty ? sender : _ctrl.peerName;
+    final busy = _ctrl.isPublishBusy;
+    return Material(
+      color: Colors.transparent,
+      child: Container(
+        constraints: const BoxConstraints(maxWidth: 340),
+        padding: const EdgeInsets.fromLTRB(20, 22, 20, 16),
+        decoration: BoxDecoration(
+          color: theme.surfaceColor,
+          borderRadius: BorderRadius.circular(theme.cardRadius),
+          boxShadow: const <BoxShadow>[
+            BoxShadow(
+              color: Color(0x66000000),
+              blurRadius: 24,
+              offset: Offset(0, 10),
+            ),
+          ],
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            _ProfileAvatar(
+              name: name,
+              imageUrl: _ctrl.isMultiParty ? null : _ctrl.peerImageUrl,
+              size: 56,
+            ),
+            const SizedBox(height: 14),
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Icon(
+                  Icons.videocam_rounded,
+                  color: theme.accentColor,
+                  size: 20,
+                ),
+                const SizedBox(width: 8),
+                Flexible(
+                  child: Text(
+                    s.videoUpgradeRequest(name),
+                    textAlign: TextAlign.center,
+                    style: theme.resolvedBodyStyle.copyWith(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 20),
+            Row(
+              children: <Widget>[
+                Expanded(
+                  child: OutlinedButton(
+                    onPressed: busy ? null : _declineVideoUpgrade,
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: theme.onSurfaceColor,
+                      side: BorderSide(color: theme.mutedTextColor),
+                      shape: const StadiumBorder(),
+                      minimumSize: const Size.fromHeight(44),
+                    ),
+                    child: Text(s.videoUpgradeDecline),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: FilledButton(
+                    onPressed: busy ? null : _acceptVideoUpgrade,
+                    style: FilledButton.styleFrom(
+                      backgroundColor: theme.accentColor,
+                      foregroundColor: theme.onAccentColor,
+                      shape: const StadiumBorder(),
+                      minimumSize: const Size.fromHeight(44),
+                    ),
+                    child: Text(s.videoUpgradeAccept),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// Your own switch-to-video request is waiting for an answer.
+  Widget _buildVideoUpgradePendingChip() {
+    final theme = _theme;
     return Center(
       child: Material(
-        color: Colors.transparent,
-        child: Container(
-          width: 300,
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 18),
-          decoration: BoxDecoration(
-            color: Colors.white,
-            borderRadius: BorderRadius.circular(14),
-          ),
-          child: Column(
+        color: theme.surfaceColor.withValues(alpha: 0.94),
+        shape: const StadiumBorder(),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 6, 6, 6),
+          child: Row(
             mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(
-                '${meeting.senderName ?? 'Peer'} wants to switch to video',
-                textAlign: TextAlign.center,
-                style: const TextStyle(color: Colors.black87, fontSize: 15),
+            children: <Widget>[
+              SizedBox.square(
+                dimension: 14,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2,
+                  color: theme.accentColor,
+                ),
               ),
-              const SizedBox(height: 16),
-
-              Row(
-                mainAxisAlignment: MainAxisAlignment.end,
-                children: [
-                  TextButton(
-                    onPressed: _ctrl.isPublishBusy
-                        ? null
-                        : _declineVideoUpgrade,
-                    child: const Text(
-                      'Cancel',
-                      style: TextStyle(color: Colors.green),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  TextButton(
-                    onPressed: _ctrl.isPublishBusy ? null : _acceptVideoUpgrade,
-                    child: const Text(
-                      'Switch',
-                      style: TextStyle(color: Colors.green),
-                    ),
-                  ),
-                ],
+              const SizedBox(width: 10),
+              Flexible(
+                child: Text(
+                  _str.videoUpgradePending,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.resolvedBodyStyle.copyWith(fontSize: 13),
+                ),
+              ),
+              const SizedBox(width: 6),
+              TextButton(
+                onPressed: () => _runAction(
+                  _ctrl.cancelVideoUpgradeRequest,
+                  label: 'video_upgrade_cancel',
+                ),
+                style: TextButton.styleFrom(
+                  foregroundColor: theme.accentColor,
+                  visualDensity: VisualDensity.compact,
+                  shape: const StadiumBorder(),
+                ),
+                child: Text(_str.cancel),
               ),
             ],
           ),
@@ -1340,52 +1403,30 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
     );
   }
 
-  // Widget _buildVideoUpgradeRequestButton() {
-  //   return Material(
-  //     color: Colors.black.withValues(alpha: 0.36),
-  //     borderRadius: BorderRadius.circular(20),
-  //     child: InkWell(
-  //       borderRadius: BorderRadius.circular(20),
-  //       onTap: _ctrl.isPublishBusy
-  //           ? null
-  //           : () => _runAction(
-  //                 _ctrl.requestVideoUpgrade,
-  //                 label: 'video_upgrade_request',
-  //               ),
-  //       child: Padding(
-  //         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-  //         child: Row(
-  //           mainAxisSize: MainAxisSize.min,
-  //           mainAxisAlignment: MainAxisAlignment.center,
-  //           children: <Widget>[
-  //             const Icon(Icons.videocam_rounded, color: Colors.white70, size: 18),
-  //             const SizedBox(width: 8),
-  //             Text(
-  //               _ctrl.isPublishBusy ? 'Sending request...' : 'Switch to video call',
-  //               style: const TextStyle(color: Colors.white70, fontSize: 13),
-  //             ),
-  //           ],
-  //         ),
-  //       ),
-  //     ),
-  //   );
-  // }
-
   Widget _buildPermissionFallbackCard() {
+    final theme = _theme;
     return Material(
-      color: Colors.black.withValues(alpha: 0.45),
-      borderRadius: BorderRadius.circular(14),
+      color: theme.surfaceColor.withValues(alpha: 0.94),
+      borderRadius: BorderRadius.circular(theme.cardRadius),
       child: Padding(
-        padding: const EdgeInsets.all(12),
+        padding: const EdgeInsets.all(14),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: <Widget>[
-            Text(
-              _ctrl.permissionsMessage ??
-                  'Required call permissions are missing.',
-              style: const TextStyle(color: Colors.white, fontSize: 13),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Icon(Icons.mic_off_rounded, color: theme.dangerColor, size: 20),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    _ctrl.permissionsMessage ?? _str.permissionsMissing,
+                    style: theme.resolvedBodyStyle.copyWith(fontSize: 13),
+                  ),
+                ),
+              ],
             ),
-            const SizedBox(height: 10),
+            const SizedBox(height: 12),
             Row(
               children: <Widget>[
                 Expanded(
@@ -1395,10 +1436,11 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
                       label: 'permission_retry',
                     ),
                     style: OutlinedButton.styleFrom(
-                      foregroundColor: Colors.white70,
-                      side: const BorderSide(color: Colors.white24),
+                      foregroundColor: theme.onSurfaceColor,
+                      side: BorderSide(color: theme.mutedTextColor),
+                      shape: const StadiumBorder(),
                     ),
-                    child: const Text('Retry'),
+                    child: Text(_str.retry),
                   ),
                 ),
                 const SizedBox(width: 10),
@@ -1408,9 +1450,11 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
                       await _ctrl.openPermissionSettings();
                     }, label: 'open_settings'),
                     style: FilledButton.styleFrom(
-                      backgroundColor: Colors.orange,
+                      backgroundColor: theme.accentColor,
+                      foregroundColor: theme.onAccentColor,
+                      shape: const StadiumBorder(),
                     ),
-                    child: const Text('Open Settings'),
+                    child: Text(_str.openSettings),
                   ),
                 ),
               ],
@@ -1441,6 +1485,8 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
         anchorKey: _audioButtonKey,
         routes: _ctrl.audioRoutes,
         isVideoCall: _ctrl.hasVideo,
+        theme: _theme,
+        strings: _str,
       );
       if (picked == null || !mounted) return;
       _runAction(
@@ -1453,8 +1499,13 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
   }
 
   Widget _buildModernControls(bool isEnded, bool permissionBlocked) {
+    final s = _str;
     final isDisabled = isEnded || permissionBlocked;
-    final canToggleVideo = _ctrl.hasVideo;
+    final isVideoCall = _ctrl.hasVideo;
+    // Audio call: the camera button adds video (asks first or turns it on,
+    // per `videoUpgradeMode`); hidden when upgrades are disabled.
+    final showCamera =
+        isVideoCall || (_cfg.showVideoUpgradeButton && _ctrl.canToggleCamera);
     final shareDisabled =
         isDisabled ||
         _ctrl.isScreenShareBusy ||
@@ -1482,7 +1533,7 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
             isActive: _ctrl.isScreenSharing,
             isDisabled: shareDisabled,
             onTap: shareDisabled ? null : _toggleScreenShare,
-            semanticLabel: 'Share screen',
+            semanticLabel: s.shareScreen,
           ),
         _CallControlItem(
           buttonKey: _audioButtonKey,
@@ -1490,31 +1541,22 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
           isActive: audioActive,
           isDisabled: isDisabled,
           onTap: isDisabled ? null : () => unawaited(_onAudioButtonTap()),
-          semanticLabel: 'Audio output',
+          semanticLabel: s.audioOutput,
         ),
-        _CallControlItem(
-          icon: canToggleVideo && !_ctrl.isLocalVideoEnabled
-              ? Icons.videocam_off_rounded
-              : Icons.videocam_rounded,
-          isActive: canToggleVideo && _ctrl.isLocalVideoEnabled,
-          isDisabled: isDisabled,
-          onTap: isDisabled
-              ? null
-              : () {
-                  if (canToggleVideo) {
-                    _runAction(
-                      _ctrl.toggleLocalVideo,
-                      label: 'toggle_local_video',
-                    );
-                  } else {
-                    _runAction(
-                      _ctrl.requestVideoUpgrade,
-                      label: 'video_upgrade_request',
-                    );
-                  }
-                },
-          semanticLabel: 'Camera',
-        ),
+        if (showCamera)
+          _CallControlItem(
+            icon: isVideoCall && !_ctrl.isLocalVideoEnabled
+                ? Icons.videocam_off_rounded
+                : Icons.videocam_rounded,
+            isActive:
+                (isVideoCall && _ctrl.isLocalVideoEnabled) ||
+                _ctrl.isVideoUpgradePending,
+            isDisabled: isDisabled || _ctrl.isPublishBusy,
+            onTap: isDisabled
+                ? null
+                : () => _runAction(_ctrl.toggleCamera, label: 'camera'),
+            semanticLabel: s.camera,
+          ),
         _CallControlItem(
           // WhatsApp: always the slashed mic; filled white while muted.
           icon: Icons.mic_off_rounded,
@@ -1523,7 +1565,7 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
           onTap: isDisabled
               ? null
               : () => _runAction(_ctrl.toggleMute, label: 'toggle_mute'),
-          semanticLabel: _ctrl.isMuted ? 'Unmute' : 'Mute',
+          semanticLabel: _ctrl.isMuted ? s.unmute : s.mute,
         ),
         _CallControlItem(
           icon: Icons.call_end_rounded,
@@ -1532,7 +1574,7 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
           onTap: isEnded
               ? null
               : () => _runAction(_ctrl.endCall, label: 'end_call'),
-          semanticLabel: 'End call',
+          semanticLabel: s.endCall,
         ),
       ],
     );
@@ -1553,21 +1595,18 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
     final local = _ctrl.liveKit.currentRoom?.localParticipant;
     final name = _cfg.localDisplayName?.trim() ?? '';
     return _TileIdentity(
-      name: name.isEmpty ? 'You' : name,
+      name: name.isEmpty ? _str.you : name,
       imageUrl: _cfg.localAvatarUrl,
       isSpeaking: !_ctrl.isMuted && (local?.isSpeaking ?? false),
     );
   }
 
   _CameraOffStyle _cameraOffStyle(BuildContext context) {
-    final theme = Theme.of(context);
-    final dark = theme.brightness == Brightness.dark;
+    final background = _cfg.cameraOffBackgroundColor ?? _theme.tileColor;
     return _CameraOffStyle(
-      background:
-          _cfg.cameraOffBackgroundColor ??
-          (dark ? const Color(0xFF1F2223) : const Color(0xFFF2F3F5)),
-      accent: _cfg.cameraOffAccentColor ?? theme.colorScheme.primary,
-      dark: dark,
+      background: background,
+      accent: _cfg.cameraOffAccentColor ?? _theme.onSurfaceColor,
+      dark: ThemeData.estimateBrightnessForColor(background) == Brightness.dark,
     );
   }
 
@@ -1575,9 +1614,11 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
     _runAction(() async {
       final message = await _ctrl.toggleScreenShare();
       if (message == null || !mounted) return;
-      ScaffoldMessenger.maybeOf(context)
-        ?..hideCurrentSnackBar()
-        ..showSnackBar(SnackBar(content: Text(message)));
+      _noticeTimer?.cancel();
+      setState(() => _noticeText = message);
+      _noticeTimer = Timer(const Duration(milliseconds: 2800), () {
+        if (mounted) setState(() => _noticeText = null);
+      });
     }, label: 'toggle_screen_share');
   }
 
@@ -1604,7 +1645,7 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
       key: key,
       fit: StackFit.expand,
       children: <Widget>[
-        const ColoredBox(color: Colors.black),
+        ColoredBox(color: _cfg.backgroundColor),
         Padding(
           padding: EdgeInsets.only(
             top: topInset + 96,
@@ -1624,25 +1665,24 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
             child: Container(
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
               decoration: BoxDecoration(
-                color: Colors.black.withValues(alpha: 0.55),
+                color: _theme.scrimColor,
                 borderRadius: BorderRadius.circular(20),
-                border: Border.all(color: Colors.white24),
               ),
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: <Widget>[
-                  const Icon(
+                  Icon(
                     Icons.screen_share_rounded,
-                    color: Colors.white,
+                    color: _theme.onSurfaceColor,
                     size: 16,
                   ),
                   const SizedBox(width: 6),
                   Flexible(
                     child: Text(
-                      '${_presenterName(share.participant)} is presenting',
+                      _str.presenting(_presenterName(share.participant)),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(color: Colors.white, fontSize: 13),
+                      style: _theme.resolvedBodyStyle.copyWith(fontSize: 13),
                     ),
                   ),
                 ],
@@ -1657,7 +1697,7 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
             width: 96,
             height: 140,
             child: _VideoTile(
-              label: 'You',
+              label: _str.you,
               track: localCamera,
               name: _selfName,
               borderRadius: 14,
@@ -1672,36 +1712,41 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
   /// Shown on the sharer's device. We never render our own screen back
   /// (infinite mirror); just make the state obvious with a quick Stop.
   Widget _buildLocalScreenShareBanner() {
+    final theme = _theme;
     return Center(
       child: Material(
-        color: Colors.black.withValues(alpha: 0.6),
-        borderRadius: BorderRadius.circular(24),
+        color: theme.surfaceColor.withValues(alpha: 0.94),
+        shape: const StadiumBorder(),
         child: Padding(
           padding: const EdgeInsets.fromLTRB(14, 6, 6, 6),
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: <Widget>[
-              const Icon(
+              Icon(
                 Icons.screen_share_rounded,
-                color: Colors.greenAccent,
+                color: theme.accentColor,
                 size: 18,
               ),
               const SizedBox(width: 8),
-              const Text(
-                "You're sharing your screen",
-                style: TextStyle(color: Colors.white, fontSize: 13),
+              Flexible(
+                child: Text(
+                  _str.youAreSharing,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.resolvedBodyStyle.copyWith(fontSize: 13),
+                ),
               ),
               const SizedBox(width: 10),
               TextButton(
                 onPressed: _ctrl.isScreenShareBusy ? null : _toggleScreenShare,
                 style: TextButton.styleFrom(
-                  backgroundColor: Colors.red,
+                  backgroundColor: theme.dangerColor,
                   foregroundColor: Colors.white,
                   visualDensity: VisualDensity.compact,
                   padding: const EdgeInsets.symmetric(horizontal: 12),
                   shape: const StadiumBorder(),
                 ),
-                child: const Text('Stop'),
+                child: Text(_str.stop),
               ),
             ],
           ),
@@ -1710,9 +1755,13 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
     );
   }
 
-  Widget _buildTopSection({required bool showVideoLayout}) {
-    final subtitleText = _topSubtitle(showVideoLayout: showVideoLayout);
-    final chipText = _statusChipText(showVideoLayout: showVideoLayout);
+  Widget _buildTopSection({
+    required bool showVideoLayout,
+    required bool showGrid,
+  }) {
+    final theme = _theme;
+    final titleStyle = theme.resolvedTitleStyle.merge(_cfg.peerNameTextStyle);
+    final statusStyle = theme.resolvedStatusStyle.merge(_cfg.statusTextStyle);
 
     // Group: the group name on top (same on every device), and the people
     // who have joined underneath. Never raw user ids.
@@ -1735,79 +1784,105 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
     } else if (!isGroupCall || peerName.isNotEmpty) {
       headerName = _ctrl.peerName;
     } else {
-      headerName = participantNames;
+      headerName = participantNames.isNotEmpty
+          ? participantNames
+          : _str.groupCall;
     }
     final showParticipantLine =
         !grownFromOneToOne &&
         participantNames.isNotEmpty &&
         participantNames != headerName;
+    // The grid shows mute on your own tile; 1:1 video needs the reminder.
+    final showMutedChip =
+        showVideoLayout &&
+        !showGrid &&
+        _ctrl.status == IsometrikCallStatus.connected &&
+        _ctrl.isMuted;
 
-    return Column(
-      children: <Widget>[
-        const SizedBox(height: 10),
-        Text(
-          headerName,
-          textAlign: TextAlign.center,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: const TextStyle(
-            color: Colors.white,
-            fontWeight: FontWeight.w600,
-            fontSize: 15,
+    return Semantics(
+      liveRegion: true,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          const SizedBox(height: 8),
+          Text(
+            headerName,
+            textAlign: TextAlign.center,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: titleStyle,
           ),
-        ),
-        if (showParticipantLine) ...<Widget>[
-          const SizedBox(height: 2),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 24),
-            child: Text(
+          if (showParticipantLine) ...<Widget>[
+            const SizedBox(height: 2),
+            Text(
               participantNames,
               textAlign: TextAlign.center,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: const TextStyle(color: Colors.white60, fontSize: 12),
+              style: statusStyle.copyWith(fontSize: 12),
             ),
-          ),
-        ],
-        const SizedBox(height: 4),
-        if (subtitleText.isNotEmpty)
-          Text(
-            subtitleText,
-            textAlign: TextAlign.center,
-            style: const TextStyle(
-              color: Colors.white70,
-              fontSize: 16,
-              fontWeight: FontWeight.w400,
-            ),
-          )
-        else
-          const SizedBox(height: 22),
-        AnimatedSwitcher(
-          duration: const Duration(milliseconds: 200),
-          child: chipText.isEmpty
-              ? const SizedBox(height: 30, key: ValueKey('empty_status'))
-              : Padding(
-                  key: const ValueKey('status_chip'),
-                  padding: const EdgeInsets.only(top: 8),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 6,
-                    ),
-                    decoration: BoxDecoration(
-                      color: Colors.black.withValues(alpha: 0.3),
-                      borderRadius: BorderRadius.circular(20),
-                      border: Border.all(color: Colors.white24),
-                    ),
-                    child: Text(
-                      chipText,
-                      style: const TextStyle(color: Colors.white, fontSize: 13),
+          ],
+          const SizedBox(height: 4),
+          _buildStatusLine(statusStyle),
+          AnimatedSwitcher(
+            duration: const Duration(milliseconds: 200),
+            child: !showMutedChip
+                ? const SizedBox.shrink(key: ValueKey('no_chip'))
+                : Padding(
+                    key: const ValueKey('muted_chip'),
+                    padding: const EdgeInsets.only(top: 8),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 6,
+                      ),
+                      decoration: BoxDecoration(
+                        color: theme.scrimColor,
+                        borderRadius: BorderRadius.circular(20),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          Icon(
+                            Icons.mic_off_rounded,
+                            size: 14,
+                            color: theme.onSurfaceColor,
+                          ),
+                          const SizedBox(width: 6),
+                          Text(
+                            _str.youAreMuted,
+                            style: theme.resolvedBodyStyle.copyWith(
+                              fontSize: 13,
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
                   ),
-                ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// "Calling…" / "Ringing…" / live timer / "Call ended". The timer listens
+  /// to [IsometrikCallController.callDuration] so only this text rebuilds
+  /// every second.
+  Widget _buildStatusLine(TextStyle style) {
+    if (_ctrl.status == IsometrikCallStatus.connected) {
+      return ValueListenableBuilder<Duration>(
+        valueListenable: _ctrl.callDuration,
+        builder: (BuildContext context, Duration d, Widget? _) => Text(
+          IsometrikCallController.formatDuration(d),
+          textAlign: TextAlign.center,
+          style: style,
         ),
-        if (showVideoLayout) const SizedBox(height: 4),
-      ],
+      );
+    }
+    return Text(
+      _statusLabel(_ctrl.status, _str),
+      textAlign: TextAlign.center,
+      style: style,
     );
   }
 
@@ -1843,51 +1918,162 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
     if (names.length <= 3) return names.join(', ');
     return '${names.take(3).join(', ')} +${names.length - 3}';
   }
+}
 
-  String _durationLine() {
-    if (_ctrl.status == IsometrikCallStatus.connected) {
-      return _ctrl.statusText;
-    }
-    return '';
-  }
-
-  String _statusChipText({required bool showVideoLayout}) {
-    if (!showVideoLayout) return '';
-    if (_ctrl.status == IsometrikCallStatus.connected && _ctrl.isMuted) {
-      return 'You are muted';
-    }
-    return '';
-  }
-
-  String _topSubtitle({required bool showVideoLayout}) {
-    //  Keep existing connected behavior
-    if (_ctrl.status == IsometrikCallStatus.connected) {
-      return _durationLine();
-    }
-
-    //  For audio calls → keep existing logic
-    if (!showVideoLayout) {
-      return _statusLineForAudio();
-    }
-
-    //  NEW: Handle video call states (this was missing)
-    return switch (_ctrl.status) {
-      IsometrikCallStatus.calling => 'Calling...',
-      IsometrikCallStatus.ringing => 'Ringing...',
-      IsometrikCallStatus.connecting => 'Connecting...',
-      IsometrikCallStatus.ended => 'Call ended',
-      IsometrikCallStatus.connected => '', // already handled above
+/// Status line text for every state except the live timer.
+String _statusLabel(IsometrikCallStatus status, IsometrikCallStrings s) =>
+    switch (status) {
+      IsometrikCallStatus.calling => s.calling,
+      IsometrikCallStatus.ringing => s.ringing,
+      IsometrikCallStatus.connecting => s.connecting,
+      IsometrikCallStatus.connected => '',
+      IsometrikCallStatus.ended => s.callEnded,
     };
-  }
 
-  String _statusLineForAudio() {
-    return switch (_ctrl.status) {
-      IsometrikCallStatus.calling => 'Calling...',
-      IsometrikCallStatus.ringing => 'Ringing...',
-      IsometrikCallStatus.connecting => 'Connecting...',
-      IsometrikCallStatus.connected => _ctrl.statusText,
-      IsometrikCallStatus.ended => 'Call ended',
-    };
+/// Short message over the call (someone joined, request declined…).
+class _NoticePill extends StatelessWidget {
+  const _NoticePill({super.key, required this.text});
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = IsometrikCallThemeScope.of(context);
+    return Center(
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+        decoration: BoxDecoration(
+          color: theme.surfaceColor.withValues(alpha: 0.94),
+          borderRadius: BorderRadius.circular(20),
+        ),
+        child: Text(
+          text,
+          textAlign: TextAlign.center,
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+          style: theme.resolvedBodyStyle.copyWith(fontSize: 13),
+        ),
+      ),
+    );
+  }
+}
+
+/// One participant in the group grid: video, or the camera-off avatar, with
+/// a name pill (and mic-off badge) and a border while they speak.
+class _GridTile extends StatelessWidget {
+  const _GridTile({
+    super.key,
+    required this.label,
+    required this.identity,
+    required this.offStyle,
+    this.track,
+    this.micOff = false,
+    this.action,
+  });
+
+  final String label;
+  final _TileIdentity identity;
+  final _CameraOffStyle offStyle;
+  final VideoTrack? track;
+  final bool micOff;
+
+  /// Small button in the top-right corner (e.g. flip camera).
+  final Widget? action;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = IsometrikCallThemeScope.of(context);
+    final radius = BorderRadius.circular(theme.tileRadius);
+    final videoTrack = track;
+    return Semantics(
+      label: label,
+      child: RepaintBoundary(
+        child: LayoutBuilder(
+          builder: (BuildContext context, BoxConstraints constraints) {
+            final compact =
+                constraints.maxWidth < 140 || constraints.maxHeight < 140;
+            return Stack(
+              fit: StackFit.expand,
+              children: <Widget>[
+                ClipRRect(
+                  borderRadius: radius,
+                  child: videoTrack != null
+                      ? VideoTrackRenderer(
+                          videoTrack,
+                          key: ValueKey<String>('video_${videoTrack.sid}'),
+                          fit: VideoViewFit.cover,
+                        )
+                      : _CameraOffTile(
+                          identity: identity,
+                          style: offStyle,
+                          compact: compact,
+                          showName: false,
+                        ),
+                ),
+                // Speaking border, drawn above the video.
+                IgnorePointer(
+                  child: AnimatedContainer(
+                    duration: const Duration(milliseconds: 160),
+                    decoration: BoxDecoration(
+                      borderRadius: radius,
+                      border: Border.all(
+                        color: identity.isSpeaking && !micOff
+                            ? theme.speakingColor
+                            : Colors.transparent,
+                        width: 2.5,
+                      ),
+                    ),
+                  ),
+                ),
+                Positioned(
+                  left: 6,
+                  right: 6,
+                  bottom: 6,
+                  child: Align(
+                    alignment: Alignment.bottomLeft,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 3,
+                      ),
+                      decoration: BoxDecoration(
+                        color: theme.scrimColor,
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          if (micOff) ...<Widget>[
+                            Icon(
+                              Icons.mic_off_rounded,
+                              size: 13,
+                              color: theme.onSurfaceColor,
+                            ),
+                            const SizedBox(width: 4),
+                          ],
+                          Flexible(
+                            child: Text(
+                              label,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.resolvedTileNameStyle.copyWith(
+                                fontSize: compact ? 11 : null,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+                if (action != null && !compact)
+                  Positioned(top: 6, right: 6, child: action!),
+              ],
+            );
+          },
+        ),
+      ),
+    );
   }
 }
 
@@ -1949,15 +2135,20 @@ class _CameraOffTile extends StatelessWidget {
     required this.identity,
     required this.style,
     this.compact = false,
+    this.showName = true,
   });
 
   final _TileIdentity identity;
   final _CameraOffStyle style;
   final bool compact;
 
+  /// Off when the tile already has a name pill.
+  final bool showName;
+
   @override
   Widget build(BuildContext context) {
     final diameter = compact ? 56.0 : 104.0;
+    final dpr = MediaQuery.devicePixelRatioOf(context);
     final name = identity.name.trim();
     final initial = isometrikInitials(name);
     final initialAvatar = ColoredBox(
@@ -1987,8 +2178,13 @@ class _CameraOffTile extends StatelessWidget {
                 child: ClipOval(
                   child: url.isEmpty
                       ? initialAvatar
-                      : Image.network(
-                          url,
+                      : Image(
+                          // Decode at display size, not the full photo.
+                          image: ResizeImage(
+                            NetworkImage(url),
+                            width: (diameter * dpr).round(),
+                            policy: ResizeImagePolicy.fit,
+                          ),
                           fit: BoxFit.cover,
                           errorBuilder: (_, _, _) => initialAvatar,
                         ),
@@ -2005,7 +2201,7 @@ class _CameraOffTile extends StatelessWidget {
                       )
                     : null,
               ),
-              if (!compact)
+              if (!compact && showName)
                 Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 16),
                   child: Text(
@@ -2013,11 +2209,9 @@ class _CameraOffTile extends StatelessWidget {
                     textAlign: TextAlign.center,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: style.accent,
-                      fontSize: 22,
-                      fontWeight: FontWeight.w500,
-                    ),
+                    style: IsometrikCallThemeScope.of(
+                      context,
+                    ).resolvedTitleStyle.copyWith(color: style.accent),
                   ),
                 ),
             ],
@@ -2067,7 +2261,7 @@ class _VideoTile extends StatelessWidget {
       child: Stack(
         fit: StackFit.expand,
         children: <Widget>[
-          Container(color: Colors.white10),
+          ColoredBox(color: IsometrikCallThemeScope.of(context).tileColor),
           if (track == null && identity != null && offStyle != null)
             _CameraOffTile(
               identity: identity!,
@@ -2089,7 +2283,7 @@ class _VideoTile extends StatelessWidget {
                   120.0,
                 );
                 return ColoredBox(
-                  color: const Color(0xFF141A23),
+                  color: IsometrikCallThemeScope.of(context).tileColor,
                   child: Center(
                     child: _ProfileAvatar(
                       name: name,
@@ -2206,11 +2400,15 @@ class _IsometrikMinimizedCallOverlay {
                     _restoringMeetingIds.remove(controller.meetingId);
                   }
                 },
-                child: Material(
-                  color: Colors.transparent,
-                  child: _MinimizedCallWindow(
-                    controller: controller,
-                    config: config,
+                child: IsometrikCallThemeScope.wrap(
+                  theme: config.resolvedTheme,
+                  strings: config.resolvedStrings,
+                  child: Material(
+                    color: Colors.transparent,
+                    child: _MinimizedCallWindow(
+                      controller: controller,
+                      config: config,
+                    ),
                   ),
                 ),
               ),
@@ -2397,7 +2595,11 @@ class _MinimizedCallWindowState extends State<_MinimizedCallWindow>
       width: _kMinimizedWindowSize.width,
       height: _kMinimizedWindowSize.height,
       decoration: BoxDecoration(
-        color: const Color(0xFF0B0E13),
+        color:
+            IsometrikCallThemeScope.of(
+              context,
+            ).backgroundGradient.firstOrNull ??
+            widget.config.backgroundColor,
         borderRadius: BorderRadius.circular(16),
         border: Border.all(color: Colors.white.withValues(alpha: 0.08)),
         boxShadow: const <BoxShadow>[
@@ -2464,16 +2666,8 @@ class _MinimizedCallWindowState extends State<_MinimizedCallWindow>
         Positioned(
           left: 6,
           bottom: 6,
-          child: Text(
-            widget.controller.statusText,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(
-              color: Colors.white70,
-              fontSize: 10,
-              fontWeight: FontWeight.w500,
-            ),
-          ),
+          right: 46,
+          child: _MiniStatusText(controller: widget.controller),
         ),
       ],
     );
@@ -2530,7 +2724,7 @@ class _MinimizedCallWindowState extends State<_MinimizedCallWindow>
 
   static String _displayNameForParticipant(
     RemoteParticipant participant, {
-    required int fallbackIndex,
+    required String fallback,
   }) {
     final dynamic p = participant;
     final rawName = (p.name as String?)?.trim() ?? '';
@@ -2547,7 +2741,7 @@ class _MinimizedCallWindowState extends State<_MinimizedCallWindow>
         return candidate;
       }
     }
-    return 'User $fallbackIndex';
+    return fallback;
   }
 
   static String _nameFromMetadata(String metadataRaw) {
@@ -2662,8 +2856,25 @@ IsometrikParticipantProfile _resolveRemoteParticipant(
   required IsometrikCallController ctrl,
   required IsometrikCallPageConfig cfg,
   required int fallbackIndex,
+}) => _resolveProfileByIdentity(
+  participant.identity,
+  ctrl: ctrl,
+  cfg: cfg,
+  fallbackName: () => _MinimizedCallWindowState._displayNameForParticipant(
+    participant,
+    fallback: cfg.resolvedStrings.participantFallbackName(fallbackIndex),
+  ),
+);
+
+/// [_resolveRemoteParticipant] by user id alone — also works for someone who
+/// already left the room (join / leave toasts).
+IsometrikParticipantProfile _resolveProfileByIdentity(
+  String identity, {
+  required IsometrikCallController ctrl,
+  required IsometrikCallPageConfig cfg,
+  required String Function() fallbackName,
 }) {
-  final ids = _identityCandidates(participant.identity);
+  final ids = _identityCandidates(identity);
 
   IsometrikParticipantProfile? fromHost;
   final resolver = cfg.participantResolver;
@@ -2699,10 +2910,7 @@ IsometrikParticipantProfile _resolveRemoteParticipant(
       ? hostName
       : memberName.isNotEmpty
       ? memberName
-      : _MinimizedCallWindowState._displayNameForParticipant(
-          participant,
-          fallbackIndex: fallbackIndex,
-        );
+      : fallbackName();
   return IsometrikParticipantProfile(
     name: name,
     imageUrl: image(fromHost?.imageUrl) ?? image(member?.memberProfileImageUrl),
@@ -2738,7 +2946,8 @@ class _MiniProfileTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final bg = _avatarColor(name);
+    final theme = IsometrikCallThemeScope.of(context);
+    final bg = theme.avatarColorFor(name);
     final double avatarRadius;
     final double letterSize;
     if (compact) {
@@ -2755,7 +2964,7 @@ class _MiniProfileTile extends StatelessWidget {
 
     return Container(
       decoration: BoxDecoration(
-        color: const Color(0xFF171C24),
+        color: theme.tileColor,
         borderRadius: BorderRadius.circular(borderRadius),
         border: Border.all(color: Colors.white10),
       ),
@@ -2827,19 +3036,6 @@ class _MiniProfileTile extends StatelessWidget {
       ),
     );
   }
-
-  static Color _avatarColor(String seed) {
-    final colors = <Color>[
-      const Color(0xFF5E60CE),
-      const Color(0xFF3A86FF),
-      const Color(0xFF2A9D8F),
-      const Color(0xFFE76F51),
-      const Color(0xFFB5179E),
-      const Color(0xFF577590),
-    ];
-    final index = seed.hashCode.abs() % colors.length;
-    return colors[index];
-  }
 }
 
 bool _hasImage(String? url) => url != null && url.trim().isNotEmpty;
@@ -2858,8 +3054,10 @@ class _ProfileAvatar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     // Person icon (not '?') when there is no name at all.
+    final theme = IsometrikCallThemeScope.of(context);
     final initials = name.trim().isEmpty ? '' : isometrikInitials(name);
     final url = imageUrl?.trim() ?? '';
+    final dpr = MediaQuery.devicePixelRatioOf(context);
     return Container(
       width: size,
       height: size,
@@ -2869,15 +3067,22 @@ class _ProfileAvatar extends StatelessWidget {
       ),
       child: CircleAvatar(
         radius: size / 2,
-        backgroundColor: _MiniProfileTile._avatarColor(name),
-        foregroundImage: url.isEmpty ? null : NetworkImage(url),
+        backgroundColor: theme.avatarColorFor(name),
+        // Decode at display size, not the full photo.
+        foregroundImage: url.isEmpty
+            ? null
+            : ResizeImage(
+                NetworkImage(url),
+                width: (size * dpr).round(),
+                policy: ResizeImagePolicy.fit,
+              ),
         // Keep initials on error instead of throwing.
         onForegroundImageError: url.isEmpty ? null : (_, _) {},
         child: initials.isEmpty
             ? Icon(
                 Icons.person_rounded,
                 size: size * 0.6,
-                color: Colors.white70,
+                color: theme.secondaryTextColor,
               )
             : Text(
                 initials,
@@ -2885,6 +3090,7 @@ class _ProfileAvatar extends StatelessWidget {
                   color: Colors.white,
                   fontSize: size * 0.38,
                   fontWeight: FontWeight.w600,
+                  fontFamily: theme.fontFamily,
                 ),
               ),
       ),
@@ -2904,7 +3110,7 @@ class _MiniSelfPreview extends StatelessWidget {
       width: 34,
       height: 50,
       decoration: BoxDecoration(
-        color: const Color(0xFF171C24),
+        color: IsometrikCallThemeScope.of(context).tileColor,
         borderRadius: BorderRadius.circular(8),
       ),
       child: Stack(
@@ -2918,7 +3124,9 @@ class _MiniSelfPreview extends StatelessWidget {
               child: Center(
                 child: CircleAvatar(
                   radius: 11,
-                  backgroundColor: Color(0xFFE76F51),
+                  backgroundColor: IsometrikCallThemeScope.of(
+                    context,
+                  ).avatarColorFor(selfInitial),
                   child: Text(
                     selfInitial,
                     style: TextStyle(
@@ -2937,22 +3145,32 @@ class _MiniSelfPreview extends StatelessWidget {
 }
 
 class _TopOverlayIconButton extends StatelessWidget {
-  const _TopOverlayIconButton({required this.icon, required this.onTap});
+  const _TopOverlayIconButton({
+    required this.icon,
+    required this.onTap,
+    this.semanticLabel,
+  });
 
   final IconData icon;
   final VoidCallback onTap;
+  final String? semanticLabel;
 
   @override
   Widget build(BuildContext context) {
-    return Material(
-      color: Colors.black.withValues(alpha: 0.38),
-      shape: const CircleBorder(),
-      child: InkWell(
-        customBorder: const CircleBorder(),
-        onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.all(11),
-          child: Icon(icon, color: Colors.white70, size: 19),
+    final theme = IsometrikCallThemeScope.of(context);
+    return Semantics(
+      button: true,
+      label: semanticLabel,
+      child: Material(
+        color: theme.scrimColor,
+        shape: const CircleBorder(),
+        child: InkWell(
+          customBorder: const CircleBorder(),
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.all(11),
+            child: Icon(icon, color: theme.onSurfaceColor, size: 20),
+          ),
         ),
       ),
     );
@@ -2964,15 +3182,17 @@ class _VideoOverlayActionButton extends StatelessWidget {
     required this.icon,
     required this.onTap,
     this.enabled = true,
+    this.semanticLabel,
   });
 
   final IconData icon;
   final VoidCallback onTap;
   final bool enabled;
+  final String? semanticLabel;
 
   @override
   Widget build(BuildContext context) {
-    return Material(
+    final material = Material(
       color: enabled
           ? Colors.black.withValues(alpha: 0.5)
           : Colors.black.withValues(alpha: 0.26),
@@ -2990,14 +3210,23 @@ class _VideoOverlayActionButton extends StatelessWidget {
         ),
       ),
     );
+    return Semantics(
+      button: true,
+      enabled: enabled,
+      label:
+          semanticLabel ??
+          IsometrikCallThemeScope.stringsOf(context).flipCamera,
+      child: material,
+    );
   }
 }
 
 /// Animated pulsing ring around the avatar during calling/ringing states.
 class _PulsingRing extends StatefulWidget {
-  const _PulsingRing({required this.diameter});
+  const _PulsingRing({required this.diameter, required this.color});
 
   final double diameter;
+  final Color color;
 
   @override
   State<_PulsingRing> createState() => _PulsingRingState();
@@ -3038,12 +3267,47 @@ class _PulsingRingState extends State<_PulsingRing>
               height: widget.diameter,
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
-                border: Border.all(color: Colors.white24, width: 2),
+                border: Border.all(color: widget.color, width: 2),
               ),
             ),
           ),
         );
       },
+    );
+  }
+}
+
+/// Status / timer in the minimized window; only this text ticks.
+class _MiniStatusText extends StatelessWidget {
+  const _MiniStatusText({required this.controller});
+
+  final IsometrikCallController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = IsometrikCallThemeScope.of(context);
+    final style = theme.resolvedStatusStyle.copyWith(
+      fontSize: 10,
+      fontWeight: FontWeight.w500,
+    );
+    if (controller.status != IsometrikCallStatus.connected) {
+      return Text(
+        _statusLabel(
+          controller.status,
+          IsometrikCallThemeScope.stringsOf(context),
+        ),
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: style,
+      );
+    }
+    return ValueListenableBuilder<Duration>(
+      valueListenable: controller.callDuration,
+      builder: (BuildContext context, Duration d, Widget? _) => Text(
+        IsometrikCallController.formatDuration(d),
+        maxLines: 1,
+        style: style,
+      ),
     );
   }
 }

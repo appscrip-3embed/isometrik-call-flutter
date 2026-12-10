@@ -1,12 +1,13 @@
 part of 'isometrik_call_page.dart';
 
-// WhatsApp-style dark sheets for "who's on this call" and "Add people".
+// Sheets for "who's on this call" and "Add people", colored by
+// [IsometrikCallTheme] (`sheetColor`, `sheetRowColor`, `accentColor`).
 
-const Color _kSheetBg = Color(0xFF121414);
-const Color _kSheetRowBg = Color(0xFF1F2222);
-const Color _kSheetMuted = Color(0xFF8D9598);
-const Color _kSheetAccent = Color(0xFF21C063);
-const Color _kSheetAddCircleBg = Color(0xFF1D3B2D);
+extension on BuildContext {
+  IsometrikCallTheme get _callTheme => IsometrikCallThemeScope.of(this);
+  IsometrikCallStrings get _callStrings =>
+      IsometrikCallThemeScope.stringsOf(this);
+}
 
 /// True when [member] is the LiveKit participant [participant].
 bool _memberMatchesParticipant(
@@ -20,11 +21,14 @@ bool _memberMatchesParticipant(
       (ident.isNotEmpty && ids.contains(ident));
 }
 
-String _memberDisplayName(IsometrikMeetingMemberDetail m) {
+String _memberDisplayName(
+  IsometrikMeetingMemberDetail m, [
+  String unknown = 'Unknown',
+]) {
   final name = m.userName.trim();
   if (name.isNotEmpty) return name;
   final ident = m.userIdentifier.trim();
-  return ident.isNotEmpty ? ident : 'Unknown';
+  return ident.isNotEmpty ? ident : unknown;
 }
 
 String? _resolvedImage(IsometrikCallPageConfig cfg, String raw) {
@@ -47,17 +51,21 @@ Future<void> _showParticipantsSheet({
     isScrollControlled: true,
     backgroundColor: Colors.transparent,
     barrierColor: Colors.black26,
-    builder: (BuildContext sheetContext) => DraggableScrollableSheet(
-      initialChildSize: 0.6,
-      minChildSize: 0.35,
-      maxChildSize: 0.92,
-      expand: false,
-      builder: (BuildContext context, ScrollController scrollController) =>
-          _ParticipantsSheet(
-            ctrl: ctrl,
-            cfg: cfg,
-            scrollController: scrollController,
-          ),
+    builder: (BuildContext sheetContext) => IsometrikCallThemeScope.wrap(
+      theme: cfg.resolvedTheme,
+      strings: cfg.resolvedStrings,
+      child: DraggableScrollableSheet(
+        initialChildSize: 0.6,
+        minChildSize: 0.35,
+        maxChildSize: 0.92,
+        expand: false,
+        builder: (BuildContext context, ScrollController scrollController) =>
+            _ParticipantsSheet(
+              ctrl: ctrl,
+              cfg: cfg,
+              scrollController: scrollController,
+            ),
+      ),
     ),
   );
 }
@@ -90,9 +98,9 @@ class _ParticipantsSheet extends StatelessWidget {
         ];
 
         return DecoratedBox(
-          decoration: const BoxDecoration(
-            color: _kSheetBg,
-            borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+          decoration: BoxDecoration(
+            color: context._callTheme.sheetColor,
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
           ),
           child: ListView(
             controller: scrollController,
@@ -107,12 +115,10 @@ class _ParticipantsSheet extends StatelessWidget {
               Padding(
                 padding: const EdgeInsets.only(top: 14, bottom: 18),
                 child: Text(
-                  '${remotes.length} connected',
+                  context._callStrings.connectedCount(remotes.length),
                   textAlign: TextAlign.center,
-                  style: const TextStyle(
-                    color: Colors.white,
+                  style: context._callTheme.resolvedTitleStyle.copyWith(
                     fontSize: 18,
-                    fontWeight: FontWeight.w600,
                   ),
                 ),
               ),
@@ -122,17 +128,19 @@ class _ParticipantsSheet extends StatelessWidget {
                   leading: Container(
                     width: 44,
                     height: 44,
-                    decoration: const BoxDecoration(
-                      color: _kSheetAddCircleBg,
+                    decoration: BoxDecoration(
+                      color: context._callTheme.accentColor.withValues(
+                        alpha: 0.18,
+                      ),
                       shape: BoxShape.circle,
                     ),
-                    child: const Icon(
+                    child: Icon(
                       Icons.add_rounded,
-                      color: _kSheetAccent,
+                      color: context._callTheme.accentColor,
                       size: 28,
                     ),
                   ),
-                  title: 'Add people',
+                  title: context._callStrings.addPeople,
                   onTap: () => _showAddPeopleSheet(
                     context: context,
                     ctrl: ctrl,
@@ -140,7 +148,7 @@ class _ParticipantsSheet extends StatelessWidget {
                   ),
                 ),
               if (remotes.isNotEmpty) ...<Widget>[
-                const _SheetSectionTitle('Connected'),
+                _SheetSectionTitle(context._callStrings.connectedSection),
                 for (var i = 0; i < remotes.length; i++)
                   Builder(
                     builder: (BuildContext context) {
@@ -158,9 +166,9 @@ class _ParticipantsSheet extends StatelessWidget {
                         ),
                         title: profile.name,
                         trailing: remotes[i].isMuted
-                            ? const Icon(
+                            ? Icon(
                                 Icons.mic_off_rounded,
-                                color: _kSheetMuted,
+                                color: context._callTheme.mutedTextColor,
                                 size: 20,
                               )
                             : null,
@@ -169,32 +177,41 @@ class _ParticipantsSheet extends StatelessWidget {
                   ),
               ],
               if (notConnected.isNotEmpty) ...<Widget>[
-                const _SheetSectionTitle('Not connected'),
+                _SheetSectionTitle(context._callStrings.notConnectedSection),
                 for (final m in notConnected)
                   _SheetRow(
                     leading: _ProfileAvatar(
-                      name: _memberDisplayName(m),
+                      name: _memberDisplayName(
+                        m,
+                        context._callStrings.unknownParticipant,
+                      ),
                       imageUrl: _resolvedImage(cfg, m.userProfileImageUrl),
                       size: 44,
                     ),
-                    title: _memberDisplayName(m),
+                    title: _memberDisplayName(
+                      m,
+                      context._callStrings.unknownParticipant,
+                    ),
                     trailing: m.hasLeft
-                        ? const Text(
-                            'Left',
-                            style: TextStyle(color: _kSheetMuted, fontSize: 14),
+                        ? Text(
+                            context._callStrings.leftCall,
+                            style: TextStyle(
+                              color: context._callTheme.mutedTextColor,
+                              fontSize: 14,
+                            ),
                           )
                         : const _RingingDots(),
                   ),
               ],
               if (ctrl.isLoadingMembers)
-                const Padding(
-                  padding: EdgeInsets.only(top: 24),
+                Padding(
+                  padding: const EdgeInsets.only(top: 24),
                   child: Center(
                     child: SizedBox.square(
                       dimension: 22,
                       child: CircularProgressIndicator(
                         strokeWidth: 2,
-                        color: _kSheetMuted,
+                        color: context._callTheme.mutedTextColor,
                       ),
                     ),
                   ),
@@ -237,8 +254,8 @@ class _SheetSectionTitle extends StatelessWidget {
       padding: const EdgeInsets.fromLTRB(4, 22, 4, 10),
       child: Text(
         text,
-        style: const TextStyle(
-          color: _kSheetMuted,
+        style: TextStyle(
+          color: context._callTheme.mutedTextColor,
           fontSize: 15,
           fontWeight: FontWeight.w500,
         ),
@@ -265,7 +282,7 @@ class _SheetRow extends StatelessWidget {
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
       child: Material(
-        color: _kSheetRowBg,
+        color: context._callTheme.sheetRowColor,
         borderRadius: BorderRadius.circular(30),
         clipBehavior: Clip.antiAlias,
         child: InkWell(
@@ -338,7 +355,9 @@ class _RingingDotsState extends State<_RingingDots>
               height: 7,
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
-                color: _kSheetMuted.withValues(alpha: _dotAlpha(i)),
+                color: context._callTheme.mutedTextColor.withValues(
+                  alpha: _dotAlpha(i),
+                ),
               ),
             ),
         ],
