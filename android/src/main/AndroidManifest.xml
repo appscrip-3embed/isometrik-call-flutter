@@ -6,6 +6,9 @@
   <!-- Screen share: Android 14+ requires a running mediaProjection foreground service. -->
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+  <!-- Sharing sends the app to the background; Android 11+ silences the mic
+       there unless a microphone-type foreground service is running. -->
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
   <application>
     <receiver
       android:name=".IsometrikIncomingActionReceiver"
@@ -13,6 +16,6 @@
     <service
       android:name=".IsometrikScreenCaptureService"
       android:exported="false"
-      android:foregroundServiceType="mediaProjection" />
+      android:foregroundServiceType="mediaProjection|microphone" />
   </application>
 </manifest>
