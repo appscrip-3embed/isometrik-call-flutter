@@ -18,6 +18,7 @@ import '../platform/isometrik_flutter_call_facade.dart';
 import '../router/isometrik_meeting_router.dart';
 import '../sdk/isometrik_call_sdk.dart';
 import '../utils/isometrik_log.dart';
+import '../utils/member_event.dart';
 
 const String _tag = 'CallController';
 
@@ -251,8 +252,20 @@ class IsometrikCallController extends ChangeNotifier {
 
   @override
   void notifyListeners() {
+    _registerGroupIfNeeded();
     super.notifyListeners();
     _stateChanges.notify();
+  }
+
+  bool _groupRegistered = false;
+
+  /// Once this call has more than two people, one invitee declining must no
+  /// longer end it (also for calls that started 1:1 or were joined from a
+  /// list).
+  void _registerGroupIfNeeded() {
+    if (_groupRegistered || !isMultiParty) return;
+    _groupRegistered = true;
+    sdk.registerGroupCall(meetingId);
   }
 
   /// Formatted elapsed time since connected (e.g. "01:23" or "01:02:03").
@@ -612,6 +625,7 @@ class IsometrikCallController extends ChangeNotifier {
 
   void _attach() {
     sdk.meetingRouterContext.uiMeetingId = meetingId;
+    _registerGroupIfNeeded();
     try {
       _lifecycleListener = AppLifecycleListener(
         onStateChange: _onAppLifecycleChanged,
@@ -704,6 +718,13 @@ class IsometrikCallController extends ChangeNotifier {
         notifyListeners();
       case IsometrikRoutedVideoUpgradeAccepted():
         _videoUpgradeRequest = null;
+        if (!_videoUpgradePending) {
+          // Accepted after this side cancelled or the request timed out:
+          // the camera stays off.
+          IsometrikLog.d(_tag, '[$meetingId] late video accept ignored');
+          notifyListeners();
+          return;
+        }
         _clearVideoUpgradePending();
         unawaited(_enableVideo());
       default:
@@ -711,16 +732,8 @@ class IsometrikCallController extends ChangeNotifier {
     }
   }
 
-  bool _isLocalMemberLeftEvent(IsometrikMeeting meeting) {
-    final localUserId = sdk.meetingRouterContext.currentUserId;
-    if (localUserId == null || localUserId.isEmpty) return false;
-    final actor =
-        meeting.userId ??
-        meeting.senderId ??
-        meeting.createdBy ??
-        meeting.initiatorIdentifier;
-    return actor != null && actor == localUserId;
-  }
+  bool _isLocalMemberLeftEvent(IsometrikMeeting meeting) =>
+      isLocalMemberEvent(meeting, sdk.meetingRouterContext.currentUserId);
 
   void _onMemberLeftOrRejected(IsometrikMeeting meeting) {
     final action = meeting.meetingAction;
@@ -941,7 +954,13 @@ class IsometrikCallController extends ChangeNotifier {
         IsometrikLog.w(_tag, '[$meetingId] leave failed', e);
       });
     }
-    await _stopTone();
+    // Never connected and no end tone to follow: give the audio session back
+    // (iOS), or other apps stay ducked after a cancelled call.
+    final endTone = _toneOnEnd;
+    await _stopTone(
+      restoreAudioMode:
+          _connectedAt == null && (endTone == null || !_toneEnabled(endTone)),
+    );
     try {
       await _disconnectMedia();
     } catch (_) {}
@@ -981,14 +1000,17 @@ class IsometrikCallController extends ChangeNotifier {
   // Tones / Android ongoing-call service
   // ---------------------------------------------------------------------------
 
-  Future<void> _startTone(IsometrikCallTone tone) async {
+  bool _toneEnabled(IsometrikCallTone tone) {
     final sounds = sdk.callSounds;
-    final enabled = switch (tone) {
+    return switch (tone) {
       IsometrikCallTone.ringback => sounds.ringback,
       IsometrikCallTone.busy => sounds.busy,
       IsometrikCallTone.ended => sounds.callEnded,
     };
-    if (!enabled) return;
+  }
+
+  Future<void> _startTone(IsometrikCallTone tone) async {
+    if (!_toneEnabled(tone)) return;
     // Ringback only while still dialling.
     if (tone == IsometrikCallTone.ringback &&
         _status != IsometrikCallStatus.ringing &&
@@ -999,10 +1021,12 @@ class IsometrikCallController extends ChangeNotifier {
     await sdk.native.startCallTone(tone, speaker: _speaker);
   }
 
-  Future<void> _stopTone() async {
+  /// [restoreAudioMode]: iOS gives back the audio session the tone player
+  /// configured. Only when no call media will use it.
+  Future<void> _stopTone({bool restoreAudioMode = false}) async {
     if (!_toneActive) return;
     _toneActive = false;
-    await sdk.native.stopCallTone();
+    await sdk.native.stopCallTone(restoreAudioMode: restoreAudioMode);
   }
 
   static bool get _isAndroid =>
@@ -2198,7 +2222,10 @@ class IsometrikCallController extends ChangeNotifier {
       case IsometrikSuccess(:final data):
         rtcToken = data.rtcToken;
         await _connectAndPublish();
-      case IsometrikFailure():
+      case IsometrikFailure(:final error):
+        IsometrikLog.w(_tag, '[$meetingId] accept failed', error);
+        // Tell the server, so the caller stops ringing.
+        unawaited(sdk.rejectCallOnce(meetingId).catchError((Object _) {}));
         _endWith(
           IsometrikCallEndReason.failed,
           native: IsometrikNativeEndReason.failed,
@@ -2229,7 +2256,7 @@ class IsometrikCallController extends ChangeNotifier {
     _lifecycleListener?.dispose();
     _lifecycleListener = null;
     unawaited(_notices.close());
-    unawaited(_stopTone());
+    unawaited(_stopTone(restoreAudioMode: _connectedAt == null));
     unawaited(_stopOngoingCallService());
     _audioRoutesRefreshTimer?.cancel();
     _membersRefetchTimer?.cancel();

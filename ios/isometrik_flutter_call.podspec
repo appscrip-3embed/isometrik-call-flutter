@@ -4,7 +4,7 @@
 #
 Pod::Spec.new do |s|
   s.name             = 'isometrik_flutter_call'
-  s.version          = '0.0.1'
+  s.version          = '1.0.0'
   s.summary          = 'Flutter calling SDK bridge for CallKit/PushKit.'
   s.description      = <<-DESC
 Flutter package that exposes iOS CallKit + PushKit primitives and

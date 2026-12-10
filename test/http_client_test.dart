@@ -111,6 +111,40 @@ void main() {
     expect(error.toString(), contains('timed out'));
   });
 
+  test('timed-out request that later succeeds reports it', () async {
+    final slow = Completer<http.Response>();
+    final late = Completer<Map<String, dynamic>>();
+    final client = _client(
+      (_) => slow.future,
+      timeout: const Duration(milliseconds: 20),
+    );
+    final r = await client.sendJson(
+      _endpoint,
+      decode: _id,
+      onLateSuccess: late.complete,
+    );
+    expect(r, isA<IsometrikFailure<Map<String, dynamic>>>());
+    slow.complete(http.Response('{"meetingId":"late-1"}', 200));
+    expect(await late.future, <String, dynamic>{'meetingId': 'late-1'});
+  });
+
+  test('a late failure is not reported as success', () async {
+    final slow = Completer<http.Response>();
+    var called = false;
+    final client = _client(
+      (_) => slow.future,
+      timeout: const Duration(milliseconds: 20),
+    );
+    await client.sendJson(
+      _endpoint,
+      decode: _id,
+      onLateSuccess: (_) => called = true,
+    );
+    slow.complete(http.Response('{"error":"nope"}', 500));
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+    expect(called, isFalse);
+  });
+
   test('debug log never contains secrets by default', () async {
     final log = <String>[];
     final client = _client(

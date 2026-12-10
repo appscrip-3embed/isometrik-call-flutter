@@ -123,7 +123,10 @@ class IsometrikScreenCaptureService : Service() {
             pendingStart = onReady
             try {
                 val intent = Intent(context, IsometrikScreenCaptureService::class.java)
-                ContextCompat.startForegroundService(context, intent)
+                // startService (the app is in the foreground right after the consent
+                // dialog): a failed startForeground then reports an error through
+                // [onReady] instead of crashing the app.
+                context.startService(intent)
             } catch (e: Exception) {
                 completePending(e)
             }

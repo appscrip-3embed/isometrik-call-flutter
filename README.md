@@ -15,6 +15,9 @@ See **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** for layer diagram and exten
 
 **Integration steps for host apps:** **[INTEGRATION.md](INTEGRATION.md)**.
 
+**Before going live:** **[docs/PRODUCTION_CHECKLIST.md](docs/PRODUCTION_CHECKLIST.md)**
+(credentials, TLS, store declarations, known limitations, device test matrix).
+
 ## Features
 
 - **1:1 and group calls** (audio and video) with a ready-made call screen
@@ -130,11 +133,12 @@ cd example && flutter run
 
 ## Android host app setup
 
-The plugin manifest declares notifications, full-screen intent, foreground
-service (microphone, media projection) and audio-settings permissions. Add
-`android.permission.BLUETOOTH_CONNECT` to your app for Bluetooth headsets on
-Android 12+, and ask for `RECORD_AUDIO` / `CAMERA` (the SDK does this on call
-start).
+The plugin manifest declares network, notifications, full-screen intent,
+foreground service (microphone, media projection) and audio-settings
+permissions. Add `android.permission.BLUETOOTH_CONNECT` to your app for
+Bluetooth headsets on Android 12+: the SDK then asks for it together with the
+microphone on call start (a denial never blocks the call). The SDK also asks
+for `RECORD_AUDIO` / `CAMERA` on call start.
 
 ## Security
 
@@ -149,5 +153,5 @@ start).
 
 ## pub.dev checklist
 
-- Fill `repository`, `issue_tracker`, and real `homepage` in `pubspec.yaml`.
+- Confirm `homepage` in `pubspec.yaml` (`repository` / `issue_tracker` point at the GitHub repo).
 - Add changelog and API docs for each release.

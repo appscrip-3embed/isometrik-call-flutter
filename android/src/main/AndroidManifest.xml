@@ -1,4 +1,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <!-- REST, MQTT and LiveKit. Flutter only adds INTERNET to debug / profile
+       builds, so a release app without it could not place any call. -->
+  <uses-permission android:name="android.permission.INTERNET" />
+  <!-- WebRTC follows network changes (Wi-Fi <-> mobile) during a call. -->
+  <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
   <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
   <!-- Repeating vibration while an incoming call rings. -->
   <uses-permission android:name="android.permission.VIBRATE" />

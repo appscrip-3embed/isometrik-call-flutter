@@ -126,17 +126,28 @@ callSdk.meetingRouter.events.listen((event) async {
       // Swift: callDetails = meeting
       break;
     case IsometrikRoutedMeetingEnded(:final meeting):
-      // Disconnect LiveKit UI + end native call
-      await callSdk.endNativeCall();
+      // Disconnect LiveKit UI + end native call. Pass the meeting id: during
+      // call waiting the ended call may not be the one ringing.
+      await callSdk.endNativeCall(
+        reason: IsometrikNativeEndReason.remoteEnded,
+        meetingId: meeting.meetingId,
+      );
       break;
-    case IsometrikRoutedMemberLeftOrRejected():
-      await callSdk.endNativeCall();
+    case IsometrikRoutedMemberLeftOrRejected(:final meeting):
+      // 1:1 only: in a group call one person leaving / declining is not the end.
+      await callSdk.endNativeCall(
+        reason: IsometrikNativeEndReason.remoteEnded,
+        meetingId: meeting.meetingId,
+      );
       break;
     case IsometrikRoutedRemotePublishingStarted():
       await callSdk.markOutgoingConnected();
       break;
-    case IsometrikRoutedLocalSessionSuperseded():
-      await callSdk.endNativeCall();
+    case IsometrikRoutedLocalSessionSuperseded(:final meeting):
+      await callSdk.endNativeCall(
+        reason: IsometrikNativeEndReason.answeredElsewhere,
+        meetingId: meeting.meetingId,
+      );
       break;
     case IsometrikRoutedCallRinging():
       // Update UI: ringing
@@ -155,6 +166,11 @@ callSdk.meetingRouter.events.listen((event) async {
   }
 });
 ```
+
+`IsometrikRoutedVideoUpgradeCancelled` is a subtype of
+`IsometrikRoutedIgnored`, so switches written before it existed still compile
+(it lands in the `Ignored` case). To handle it, put its case **before**
+`IsometrikRoutedIgnored()`.
 
 > Use `unawaited(...)` from `dart:async` if your linter forbids unawaited futures on `listen`.
 
@@ -338,9 +354,10 @@ Custom UIs: `controller.audioRoutes`, `selectedAudioRoute`,
 `hasExternalAudioDevice`, `selectAudioRoute(route)`, `refreshAudioRoutes()`.
 Routes update live as devices connect or disconnect.
 
-**Android** — Bluetooth headsets on Android 12+ need `BLUETOOTH_CONNECT`
-(declared in the host manifest and granted at runtime). Without it only the
-speaker, earpiece and wired headsets are offered.
+**Android** — Bluetooth headsets on Android 12+ need `BLUETOOTH_CONNECT`.
+Declare it in the host manifest; the SDK then asks for it together with the
+microphone (a denial never blocks the call). Without it only the speaker,
+earpiece and wired headsets are offered.
 
 ## 7.3 Adding people to a call
 
@@ -438,10 +455,11 @@ for the same behaviour.
   alive with an "Ongoing call" foreground service whose notification has a
   **Hang up** button (`androidOngoingCallNotification: false` to manage this
   yourself).
-- **Android permissions** — the plugin declares `POST_NOTIFICATIONS`,
-  `USE_FULL_SCREEN_INTENT`, `FOREGROUND_SERVICE_MICROPHONE`,
-  `FOREGROUND_SERVICE_MEDIA_PROJECTION`, `MODIFY_AUDIO_SETTINGS` and
-  `VIBRATE`. Add `BLUETOOTH_CONNECT` for Bluetooth headsets on Android 12+.
+- **Android permissions** — the plugin declares `INTERNET`,
+  `ACCESS_NETWORK_STATE`, `POST_NOTIFICATIONS`, `USE_FULL_SCREEN_INTENT`,
+  `FOREGROUND_SERVICE_MICROPHONE`, `FOREGROUND_SERVICE_MEDIA_PROJECTION`,
+  `MODIFY_AUDIO_SETTINGS` and `VIBRATE`. Add `BLUETOOTH_CONNECT` for Bluetooth
+  headsets on Android 12+.
   On Android 14+, Google Play keeps `USE_FULL_SCREEN_INTENT` granted only for
   apps whose core feature is calling; if `NotificationManager.canUseFullScreenIntent()`
   is false, the call rings as a heads-up notification — offer a shortcut to
@@ -501,3 +519,4 @@ Release builds log warnings and errors only.
 - [ ] `mqttUseTls: true` and credentials kept out of git (§7.9)  
 
 For layer details, see **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
+Before release, go through **[docs/PRODUCTION_CHECKLIST.md](docs/PRODUCTION_CHECKLIST.md)**.

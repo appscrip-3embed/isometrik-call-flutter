@@ -1,7 +1,9 @@
 name: isometrik_flutter_call
 description: "Flutter calling SDK with LiveKit session helpers and iOS CallKit/PushKit bridge."
-version: 0.0.1
+version: 1.0.0
 homepage: https://github.com/isometrik/isometrik_flutter_call
+repository: https://github.com/appscrip-3embed/isometrik-call-flutter
+issue_tracker: https://github.com/appscrip-3embed/isometrik-call-flutter/issues
 
 environment:
   sdk: ^3.9.0

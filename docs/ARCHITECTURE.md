@@ -46,6 +46,13 @@ See **[INTEGRATION.md](../INTEGRATION.md)** for field-by-field setup.
 - Every call ends once. The SDK remembers meetings the server or another
   device ended (`isMeetingTerminated`, two-minute TTL) so the native
   `callEnded` echo does not leave / reject a second time.
+- Leave / reject retry once after a network or 5xx error; if they still fail
+  the meeting is forgotten again, so the next end retries. A create / accept
+  that timed out but succeeded later is left (`onLateSuccess`).
+- Decline vs. leave: `isLocalMemberEvent` (internal) reads the actor of a
+  decline from `userId` / `senderId` only — `createdBy` is the caller.
+- Group calls are remembered by meeting id (`registerGroupCall`): created,
+  rung or accepted as a group, or grown from 1:1 in the controller.
 - `IsometrikNativeEndReason` (`local`, `remoteEnded`, `unanswered`,
   `answeredElsewhere`, `declinedElsewhere`, `failed`) travels to native code:
   iOS reports it to CallKit (Recents), Android echoes it in `callEnded`.
@@ -53,7 +60,8 @@ See **[INTEGRATION.md](../INTEGRATION.md)** for field-by-field setup.
   one `IsometrikCallLogEntry`; the SDK logs incoming calls that never reached
   a call screen (missed, declined, answered elsewhere).
 - Call waiting: native ends target a `callId`; ending one call never touches
-  the other.
+  the other. Server-side ends (MQTT) target the meeting they name, and ending
+  the call on hold drops the call-waiting snapshot.
 
 ## iOS native (`ios/Classes/`)
 

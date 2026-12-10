@@ -35,6 +35,9 @@ class IsometrikOngoingCallService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    /** `startForeground` succeeded once; later starts only refresh the notification. */
+    private var inForeground = false
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val notification = buildNotification(
             title = intent?.getStringExtra(EXTRA_TITLE).orEmpty(),
@@ -52,10 +55,20 @@ class IsometrikOngoingCallService : Service() {
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
+            inForeground = true
         } catch (e: Exception) {
             // Background start restriction, or the microphone permission was revoked.
             Log.w(TAG, "startForeground(microphone) failed", e)
-            stopSelf()
+            if (inForeground) {
+                // Already a foreground service: keep it, just refresh the text.
+                try {
+                    getSystemService(NotificationManager::class.java)
+                        ?.notify(NOTIFICATION_ID, notification)
+                } catch (_: Exception) {
+                }
+            } else {
+                stopSelf()
+            }
         }
         return START_NOT_STICKY
     }
@@ -156,7 +169,7 @@ class IsometrikOngoingCallService : Service() {
         /**
          * Starts the service, or updates its notification when it runs.
          * @return false when Android refused (no microphone permission, or the
-         *   app is in the background on Android 12+).
+         *   app is in the background and the service is not running yet).
          */
         fun start(
             context: Context,
@@ -176,7 +189,11 @@ class IsometrikOngoingCallService : Service() {
                 .putExtra(EXTRA_CONNECTED_AT, connectedAtMillis ?: 0L)
                 .putExtra(EXTRA_CALL_ID, callId)
             return try {
-                ContextCompat.startForegroundService(context, intent)
+                // startService, not startForegroundService: if startForeground then
+                // fails (Android 14 while-in-use rules), stopSelf must not crash the
+                // app with "did not then call startForeground()". From the
+                // background this throws, which is the same answer: not started.
+                context.startService(intent)
                 true
             } catch (e: Exception) {
                 Log.w(TAG, "start failed", e)

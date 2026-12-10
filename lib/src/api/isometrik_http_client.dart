@@ -47,11 +47,17 @@ class IsometrikHttpClient {
 
   void _log(String line) => debugLog?.call(line);
 
+  /// Sends [endpoint] and decodes a 2xx body with [decode].
+  ///
+  /// A request that times out may still reach the server. Pass
+  /// [onLateSuccess] for requests that create state (a meeting, an accept): it
+  /// runs if the timed-out request later succeeds, so the caller can undo it.
   Future<IsometrikResult<T>> sendJson<T>(
     IsometrikEndpoint endpoint, {
     Object? body,
     required T Function(Map<String, dynamic> json) decode,
     bool useMeetingHeaders = true,
+    void Function(T data)? onLateSuccess,
   }) async {
     final uri = endpoint.resolveUri(baseUrl);
     final headers = <String, String>{
@@ -78,15 +84,34 @@ class IsometrikHttpClient {
     }
 
     late http.Response response;
+    final Future<http.Response> request = _send(
+      endpoint.method,
+      uri,
+      headers,
+      bodyStr,
+    );
     try {
-      response = await _send(
-        endpoint.method,
-        uri,
-        headers,
-        bodyStr,
-      ).timeout(timeout);
+      response = await request.timeout(timeout);
     } on TimeoutException {
       _log('<-- TIMEOUT after ${timeout.inSeconds}s');
+      if (onLateSuccess != null) {
+        unawaited(
+          request
+              .then<void>((late) {
+                if (late.statusCode < 200 || late.statusCode >= 300) return;
+                final raw = utf8.decode(late.bodyBytes);
+                _log('<-- LATE ${late.statusCode} after timeout');
+                onLateSuccess(
+                  decode(
+                    raw.trim().isEmpty
+                        ? <String, dynamic>{}
+                        : jsonDecode(raw) as Map<String, dynamic>,
+                  ),
+                );
+              }, onError: (Object _) {})
+              .catchError((Object _) {}),
+        );
+      }
       return const IsometrikFailure(IsometrikNetworkError('Request timed out'));
     } catch (e) {
       _log('<-- ERROR $e');

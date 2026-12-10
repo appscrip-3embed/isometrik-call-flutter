@@ -19,6 +19,7 @@ import '../services/isometrik_pushkit_token_store.dart';
 import '../services/isometrik_session_state.dart';
 import '../ui/isometrik_call_controller.dart';
 import '../utils/isometrik_log.dart';
+import '../utils/member_event.dart';
 
 const String _tag = 'CallSdk';
 
@@ -705,6 +706,11 @@ class IsometrikCallSdk {
     return m;
   }
 
+  /// Test hook: use [repository] for REST without [initialize].
+  @visibleForTesting
+  set debugMeetingRepository(IsometrikMeetingRepository? repository) =>
+      _meetings = repository;
+
   /// Auth / user search (Swift `fetchUsers` + `authenticate`).
   IsometrikAuthRepository get auth {
     final a = _auth;
@@ -925,7 +931,10 @@ class IsometrikCallSdk {
       conversationId: conversationId,
       meetingImageUrl: meetingImageUrl,
     );
-    final created = await meetings.createMeeting(body: body);
+    final created = await meetings.createMeeting(
+      body: body,
+      onLateSuccess: _leaveAbandonedMeeting,
+    );
     switch (created) {
       case IsometrikFailure(:final error):
         return IsometrikFailure(error);
@@ -1001,7 +1010,10 @@ class IsometrikCallSdk {
       conversationId: conversationId,
       meetingImageUrl: meetingImageUrl,
     );
-    final created = await meetings.createMeeting(body: body);
+    final created = await meetings.createMeeting(
+      body: body,
+      onLateSuccess: _leaveAbandonedMeeting,
+    );
     switch (created) {
       case IsometrikFailure(:final error):
         return IsometrikFailure(error);
@@ -1065,6 +1077,7 @@ class IsometrikCallSdk {
     final accepted = await meetings.acceptCall(
       meetingId: meetingId,
       deviceId: deviceId,
+      onLateSuccess: (m) => _leaveAbandonedMeeting(m, meetingId: meetingId),
     );
     switch (accepted) {
       case IsometrikFailure(:final error):
@@ -1115,6 +1128,7 @@ class IsometrikCallSdk {
     final r = await meetings.acceptCall(
       meetingId: meetingId,
       deviceId: deviceId,
+      onLateSuccess: (m) => _leaveAbandonedMeeting(m, meetingId: meetingId),
     );
     switch (r) {
       case IsometrikSuccess():
@@ -1163,38 +1177,99 @@ class IsometrikCallSdk {
   }
 
   /// Idempotent wrapper for `leaveMeeting` to avoid duplicate terminal calls.
-  Future<void> leaveMeetingOnce(String meetingId) async {
+  ///
+  /// A network or 5xx failure is retried once after
+  /// [terminalActionRetryDelay]; if that fails too, the meeting is not
+  /// remembered as ended, so a later end (or the native `callEnded` echo)
+  /// tries again.
+  Future<void> leaveMeetingOnce(String meetingId) => _terminalActionOnce(
+    meetingId,
+    label: 'leave',
+    inFlight: _leaveInFlightMeetingIds,
+    send: (mid) => meetings.leaveMeeting(meetingId: mid),
+  );
+
+  /// Idempotent wrapper for `rejectCall` to avoid duplicate terminal calls.
+  /// Retries like [leaveMeetingOnce].
+  Future<void> rejectCallOnce(String meetingId) => _terminalActionOnce(
+    meetingId,
+    label: 'reject',
+    inFlight: _rejectInFlightMeetingIds,
+    send: (mid) => rejectCall(meetingId: mid),
+  );
+
+  /// Wait before the single retry of a failed leave / reject.
+  @visibleForTesting
+  Duration terminalActionRetryDelay = const Duration(seconds: 3);
+
+  Future<void> _terminalActionOnce(
+    String meetingId, {
+    required String label,
+    required Set<String> inFlight,
+    required Future<IsometrikResult<Object?>> Function(String mid) send,
+  }) async {
     final normalized = meetingId.trim();
     if (normalized.isEmpty) return;
     // Already left / rejected here, or ended by the server.
-    if (_leaveInFlightMeetingIds.contains(normalized) ||
-        isMeetingTerminated(normalized)) {
+    if (inFlight.contains(normalized) || isMeetingTerminated(normalized)) {
       return;
     }
-    _leaveInFlightMeetingIds.add(normalized);
+    inFlight.add(normalized);
+    // Marked before the request, so the native `callEnded` echo of this end
+    // does not send a second one.
     _markTerminated(normalized);
     try {
-      await meetings.leaveMeeting(meetingId: normalized);
+      var r = await send(normalized);
+      if (r case IsometrikFailure(:final error) when _isRetryable(error)) {
+        IsometrikLog.w(_tag, '$label $normalized failed, retrying', error);
+        await Future<void>.delayed(terminalActionRetryDelay);
+        r = await send(normalized);
+      }
+      if (r case IsometrikFailure(:final error)) {
+        IsometrikLog.w(_tag, '$label $normalized failed', error);
+        if (_isRetryable(error)) _terminatedMeetings.remove(normalized);
+      }
     } finally {
-      _leaveInFlightMeetingIds.remove(normalized);
+      inFlight.remove(normalized);
     }
   }
 
-  /// Idempotent wrapper for `rejectCall` to avoid duplicate terminal calls.
-  Future<void> rejectCallOnce(String meetingId) async {
-    final normalized = meetingId.trim();
-    if (normalized.isEmpty) return;
-    if (_rejectInFlightMeetingIds.contains(normalized) ||
-        isMeetingTerminated(normalized)) {
+  /// The request may not have reached the server, so sending it again can
+  /// help. Client errors (4xx, server messages) are final.
+  static bool _isRetryable(IsometrikApiError error) => switch (error) {
+    IsometrikNetworkError() => true,
+    IsometrikHttpError(:final statusCode) =>
+      statusCode >= 500 || statusCode == 429,
+    _ => false,
+  };
+
+  /// A create / accept that timed out here still succeeded on the server:
+  /// this device already gave up on the call, so leave it. Otherwise the
+  /// other side keeps ringing (create) or sees a member who never arrives
+  /// (accept).
+  void _leaveAbandonedMeeting(IsometrikMeeting data, {String? meetingId}) {
+    final mid = (data.meetingId ?? meetingId)?.trim();
+    if (mid == null || mid.isEmpty) return;
+    if (meetingRouterContext.callDetailsMeetingId?.trim() == mid) {
+      // The call was picked up again in the meantime; leave it alone.
       return;
     }
-    _rejectInFlightMeetingIds.add(normalized);
-    _markTerminated(normalized);
-    try {
-      await rejectCall(meetingId: normalized);
-    } finally {
-      _rejectInFlightMeetingIds.remove(normalized);
-    }
+    IsometrikLog.w(_tag, 'late success for abandoned call $mid, leaving');
+    _markTerminated(mid);
+    unawaited(
+      meetings
+          .leaveMeeting(meetingId: mid)
+          .then<void>((_) {}, onError: (Object _) {}),
+    );
+  }
+
+  /// Treat [meetingId] as a group call: one invitee declining no longer ends
+  /// it. The SDK does this itself for calls it creates, rings or accepts as
+  /// groups; [IsometrikCallController] calls it when a 1:1 call grows (people
+  /// added, joined from a list).
+  void registerGroupCall(String meetingId) {
+    final mid = meetingId.trim();
+    if (mid.isNotEmpty) _groupMeetingIds.add(mid);
   }
 
   /// Mirrors `startPublishing`.
@@ -1478,6 +1553,11 @@ class IsometrikCallSdk {
         current.isNotEmpty &&
         target != current) {
       if (reason != IsometrikNativeEndReason.local) _markTerminated(target);
+      if (target == _callWaitingPreviousMeetingId?.trim()) {
+        // The call that was on hold behind a ringing one is over; there is
+        // nothing to return to when the ringing call ends.
+        _clearCallWaitingSnapshot();
+      }
       if (!_skipIosCallKit) {
         await native.endCurrentCall(callId: target, reason: reason);
       }
@@ -1691,7 +1771,10 @@ class IsometrikCallSdk {
             return;
           }
         }
-        await endNativeCall(reason: IsometrikNativeEndReason.remoteEnded);
+        await endNativeCall(
+          reason: IsometrikNativeEndReason.remoteEnded,
+          meetingId: endedMid,
+        );
       case IsometrikRoutedMemberLeftOrRejected():
         final leftMid = e.meeting.meetingId?.trim();
         final waitingPreviousMid = _callWaitingPreviousMeetingId?.trim();
@@ -1727,10 +1810,14 @@ class IsometrikCallSdk {
             }
             await endNativeCall(
               reason: IsometrikNativeEndReason.declinedElsewhere,
+              meetingId: leftMid,
             );
             return;
           }
-          await endNativeCall(reason: IsometrikNativeEndReason.remoteEnded);
+          await endNativeCall(
+            reason: IsometrikNativeEndReason.remoteEnded,
+            meetingId: leftMid,
+          );
         } else if (action == IsometrikMeetingAction.joinRequestReject) {
           if (leftMid != null && _groupMeetingIds.contains(leftMid)) {
             // One invitee declined a group call; the others can still join.
@@ -1746,7 +1833,10 @@ class IsometrikCallSdk {
           if (leftMid != null) {
             unawaited(leaveMeetingOnce(leftMid).catchError((Object _) {}));
           }
-          await endNativeCall(reason: IsometrikNativeEndReason.remoteEnded);
+          await endNativeCall(
+            reason: IsometrikNativeEndReason.remoteEnded,
+            meetingId: leftMid,
+          );
         } else {
           IsometrikLog.d(
             _tag,
@@ -1774,6 +1864,15 @@ class IsometrikCallSdk {
         final mid =
             e.meeting.meetingId?.trim() ??
             meetingRouterContext.callDetailsMeetingId?.trim();
+        if (_hasCallWaitingSnapshot &&
+            mid != null &&
+            mid == _callWaitingPreviousMeetingId?.trim()) {
+          // A new call is ringing, so `callAnsweredByDeviceId` was reset, but
+          // [mid] is the call already running on this device: its own
+          // publishing event is not "answered elsewhere".
+          IsometrikLog.d(_tag, 'auto-handler — own publishing on held $mid');
+          return;
+        }
         IsometrikLog.d(_tag, 'auto-handler — answered on another device $mid');
         _markTerminated(mid);
         if (mid != null && _isRingingIncoming(mid)) {
@@ -1786,7 +1885,10 @@ class IsometrikCallSdk {
             return;
           }
         }
-        await endNativeCall(reason: IsometrikNativeEndReason.answeredElsewhere);
+        await endNativeCall(
+          reason: IsometrikNativeEndReason.answeredElsewhere,
+          meetingId: mid,
+        );
       case IsometrikRoutedMeetingCreated():
         final meeting = e.meeting;
         final mid = meeting.meetingId?.trim();
@@ -2159,8 +2261,13 @@ class IsometrikCallSdk {
             IsometrikCallEndReason.failed,
             meeting: pending,
           );
-          _markTerminated(meetingId);
-          await endNativeCall(reason: IsometrikNativeEndReason.failed);
+          // Tell the server, so the caller stops ringing. Also marks the
+          // meeting ended, so the native echo sends nothing more.
+          unawaited(rejectCallOnce(meetingId).catchError((Object _) {}));
+          await endNativeCall(
+            reason: IsometrikNativeEndReason.failed,
+            meetingId: meetingId,
+          );
       }
     } else if (e.type == 'callEnded') {
       // CallKit ended — if the call was never accepted, reject via API.
@@ -2351,16 +2458,8 @@ class IsometrikCallSdk {
         .withNativeHasVideoHint(nativeVideo);
   }
 
-  bool _isLocalActorMeetingEvent(IsometrikMeeting meeting) {
-    final localUserId = meetingRouterContext.currentUserId;
-    if (localUserId == null || localUserId.isEmpty) return false;
-    final actor =
-        meeting.userId ??
-        meeting.senderId ??
-        meeting.createdBy ??
-        meeting.initiatorIdentifier;
-    return actor != null && actor == localUserId;
-  }
+  bool _isLocalActorMeetingEvent(IsometrikMeeting meeting) =>
+      isLocalMemberEvent(meeting, meetingRouterContext.currentUserId);
 
   // ---------------------------------------------------------------------------
   // Convenience: start outgoing call and get a ready-to-use controller

@@ -1106,7 +1106,10 @@ public class IsometrikFlutterCallPlugin: NSObject, FlutterPlugin, FlutterStreamH
 
     let hasVideo = Self.payloadIndicatesVideo(payloadData)
 
-    activeCallHasVideo = hasVideo
+    // Call waiting: the call in progress keeps its own media type.
+    if callObserver.calls.allSatisfy({ $0.hasEnded }) {
+      activeCallHasVideo = hasVideo
+    }
 
     if isSimulatorEnvironment() {
       completeVoipPushOnce()

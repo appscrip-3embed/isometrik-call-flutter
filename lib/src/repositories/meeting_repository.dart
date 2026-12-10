@@ -24,8 +24,11 @@ class IsometrikMeetingRepository {
     );
   }
 
+  /// [onLateSuccess] runs if the request timed out but the meeting was
+  /// created anyway (see [IsometrikHttpClient.sendJson]).
   Future<IsometrikResult<IsometrikMeeting>> createMeeting({
     required IsometrikCreateMeetingRequest body,
+    void Function(IsometrikMeeting meeting)? onLateSuccess,
   }) async {
     return _client.sendJson<IsometrikMeeting>(
       const IsometrikEndpoint(
@@ -34,6 +37,7 @@ class IsometrikMeetingRepository {
       ),
       body: body.toJson(),
       decode: IsometrikMeeting.fromJson,
+      onLateSuccess: onLateSuccess,
     );
   }
 
@@ -55,9 +59,12 @@ class IsometrikMeetingRepository {
     );
   }
 
+  /// [onLateSuccess] runs if the request timed out but the accept went
+  /// through anyway (see [IsometrikHttpClient.sendJson]).
   Future<IsometrikResult<IsometrikMeeting>> acceptCall({
     required String meetingId,
     required String deviceId,
+    void Function(IsometrikMeeting meeting)? onLateSuccess,
   }) async {
     final body = IsometrikStartPublishingRequest(
       meetingId: meetingId,
@@ -70,6 +77,7 @@ class IsometrikMeetingRepository {
       ),
       body: body.toJson(),
       decode: IsometrikMeeting.fromJson,
+      onLateSuccess: onLateSuccess,
     );
   }
 

@@ -949,12 +949,37 @@ class IsometrikFlutterCallPlugin :
             return
         }
 
+        // Bluetooth headsets (Android 12+): asked together with the microphone, only
+        // when the host app declares it. Optional: a denial never blocks the call.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            hostDeclaresPermission(hostActivity, Manifest.permission.BLUETOOTH_CONNECT) &&
+            ContextCompat.checkSelfPermission(hostActivity, Manifest.permission.BLUETOOTH_CONNECT) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            requestedPermissions.add(Manifest.permission.BLUETOOTH_CONNECT)
+        }
+
         pendingPermissionResult = result
         ActivityCompat.requestPermissions(
             hostActivity,
             requestedPermissions.toTypedArray(),
             permissionRequestCode
         )
+    }
+
+    private fun hostDeclaresPermission(context: Context, permission: String): Boolean = try {
+        val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            context.packageManager.getPackageInfo(
+                context.packageName,
+                PackageManager.PackageInfoFlags.of(PackageManager.GET_PERMISSIONS.toLong()),
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            context.packageManager.getPackageInfo(context.packageName, PackageManager.GET_PERMISSIONS)
+        }
+        info.requestedPermissions?.contains(permission) == true
+    } catch (_: Exception) {
+        false
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
@@ -1053,6 +1078,9 @@ class IsometrikFlutterCallPlugin :
                 microphoneGranted = granted
             } else if (permission == Manifest.permission.CAMERA) {
                 cameraGranted = granted
+            } else {
+                // Optional (Bluetooth): never sends the user to Settings.
+                continue
             }
             if (!granted && activity != null && !ActivityCompat.shouldShowRequestPermissionRationale(activity!!, permission)) {
                 requiresSettingsAction = true
