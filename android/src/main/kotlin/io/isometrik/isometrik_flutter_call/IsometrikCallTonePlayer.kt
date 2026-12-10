@@ -11,8 +11,10 @@ import android.util.Log
  * busy when the call is declined and a short tone when the other side hangs up.
  *
  * Tones play on the voice-call stream, so they follow the route the call uses
- * (earpiece, speaker, Bluetooth). The audio mode is never changed here:
- * flutter_webrtc's AudioSwitch owns it and saves / restores it around the call.
+ * (earpiece, speaker, Bluetooth). Before the call's audio is set up (dialling a
+ * video call), a speaker tone uses the media stream instead: the voice-call
+ * stream would play from the earpiece then. The audio mode is never changed
+ * here: flutter_webrtc's AudioSwitch owns it and saves / restores it.
  */
 internal object IsometrikCallTonePlayer {
     private const val TAG = "IsmCallTone"
@@ -22,8 +24,12 @@ internal object IsometrikCallTonePlayer {
     private var generator: ToneGenerator? = null
     private var releaseRunnable: Runnable? = null
 
-    /** @return false for an unknown [tone]. */
-    fun play(tone: String): Boolean {
+    /**
+     * @param speaker the call is on the loudspeaker (video calls).
+     * @param callAudioActive the audio mode is already `MODE_IN_COMMUNICATION`.
+     * @return false for an unknown [tone].
+     */
+    fun play(tone: String, speaker: Boolean = false, callAudioActive: Boolean = true): Boolean {
         val (type, durationMs) = when (tone) {
             // Continuous 440 + 480 Hz, 2 s on / 4 s off until stopped.
             "ringback" -> ToneGenerator.TONE_SUP_RINGTONE to -1
@@ -34,7 +40,7 @@ internal object IsometrikCallTonePlayer {
         }
         stop()
         try {
-            val g = ToneGenerator(AudioManager.STREAM_VOICE_CALL, VOLUME)
+            val g = ToneGenerator(streamFor(speaker, callAudioActive), VOLUME)
             generator = g
             g.startTone(type, durationMs)
             if (durationMs > 0) {
@@ -50,6 +56,10 @@ internal object IsometrikCallTonePlayer {
         }
         return true
     }
+
+    /** The stream that reaches the user: see the class comment. */
+    internal fun streamFor(speaker: Boolean, callAudioActive: Boolean): Int =
+        if (speaker && !callAudioActive) AudioManager.STREAM_MUSIC else AudioManager.STREAM_VOICE_CALL
 
     fun stop() {
         releaseRunnable?.let { handler.removeCallbacks(it) }

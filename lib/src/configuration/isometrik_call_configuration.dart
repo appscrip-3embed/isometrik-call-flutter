@@ -114,6 +114,7 @@ class IsometrikCallConfiguration {
     this.callKitIconTemplateImageName,
     this.androidIncomingRingtoneUri,
     this.androidOngoingCallNotification = true,
+    this.androidShowCallOverLockScreen = false,
     this.nativeStrings = const IsometrikNativeCallStrings(),
     this.blurIncomingUi = false,
   });
@@ -187,6 +188,18 @@ class IsometrikCallConfiguration {
   /// soon as the app goes to the background.
   final bool androidOngoingCallNotification;
 
+  /// Android: while a call rings or is live, show the app's Activity over the
+  /// lock screen and turn the screen on (`setShowWhenLocked` /
+  /// `setTurnScreenOn`), so the incoming and call screens work without
+  /// unlocking, as in WhatsApp. Both are cleared when the call ends.
+  ///
+  /// Off by default: a Flutter app is usually one Activity, so while a call
+  /// is live **every screen of the app** is reachable over the lock screen
+  /// (leave or minimize the call page). Turn it on only if your app keeps the
+  /// call page on top while the phone is locked. Off, the call rings on the
+  /// lock screen as a notification and Answer asks to unlock.
+  final bool androidShowCallOverLockScreen;
+
   /// Localized text for native notifications.
   final IsometrikNativeCallStrings nativeStrings;
 
@@ -204,6 +217,7 @@ class IsometrikCallConfiguration {
       'videoUpgradeMode': effectiveVideoUpgradeMode.name,
       'androidIncomingRingtoneUri': androidIncomingRingtoneUri,
       'androidOngoingCallNotification': androidOngoingCallNotification,
+      'androidShowCallOverLockScreen': androidShowCallOverLockScreen,
       'includeCallsInRecents': includeCallsInRecents,
       'callKitIconTemplateImageName': callKitIconTemplateImageName,
       'callSounds': callSounds.toMap(),

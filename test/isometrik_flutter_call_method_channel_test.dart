@@ -43,6 +43,28 @@ void main() {
     expect(log.single.method, 'wasCallKitReportedNatively');
   });
 
+  test(
+    'Android in-app incoming screen: answer and silent notification',
+    () async {
+      // Native returns null (older plugin): not handled, Dart answers itself.
+      expect(await platform.answerIncomingCall(callId: 'm2'), isFalse);
+      await platform.setInAppIncomingUi(enabled: true);
+      expect(log.map((c) => c.method), <String>[
+        'answerIncomingCall',
+        'setInAppIncomingUi',
+      ]);
+      expect(log.first.arguments, <String, dynamic>{'callId': 'm2'});
+      expect(log.last.arguments, <String, dynamic>{'enabled': true});
+
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(
+            channel,
+            (MethodCall methodCall) async => true,
+          );
+      expect(await platform.answerIncomingCall(callId: 'm2'), isTrue);
+    },
+  );
+
   test('endCurrentCall sends the call id and reason', () async {
     await platform.endCurrentCall(callId: 'm1', reason: 'unanswered');
     expect(log.single.method, 'endCurrentCall');

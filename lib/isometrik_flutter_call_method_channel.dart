@@ -190,6 +190,22 @@ class MethodChannelIsometrikFlutterCall extends IsometrikFlutterCallPlatform {
   }
 
   @override
+  Future<bool> answerIncomingCall({required String callId}) async {
+    final handled = await methodChannel.invokeMethod<bool>(
+      'answerIncomingCall',
+      {'callId': callId},
+    );
+    return handled ?? false;
+  }
+
+  @override
+  Future<void> setInAppIncomingUi({required bool enabled}) async {
+    await methodChannel.invokeMethod<void>('setInAppIncomingUi', {
+      'enabled': enabled,
+    });
+  }
+
+  @override
   Future<void> beginIosVoipCallAudio({
     bool hasVideo = false,
     bool preferSpeaker = false,

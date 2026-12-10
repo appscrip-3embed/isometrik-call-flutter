@@ -1882,7 +1882,8 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
   /// to [IsometrikCallController.callDuration] so only this text rebuilds
   /// every second.
   Widget _buildStatusLine(TextStyle style) {
-    if (_ctrl.status == IsometrikCallStatus.connected) {
+    if (_ctrl.status == IsometrikCallStatus.connected &&
+        !_ctrl.isReconnecting) {
       return ValueListenableBuilder<Duration>(
         valueListenable: _ctrl.callDuration,
         builder: (BuildContext context, Duration d, Widget? _) => Text(
@@ -1893,7 +1894,9 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
       );
     }
     return Text(
-      _statusLabel(_ctrl.status, _str),
+      _ctrl.isReconnecting
+          ? _str.reconnecting
+          : _statusLabel(_ctrl.status, _str),
       textAlign: TextAlign.center,
       style: style,
     );
@@ -3303,12 +3306,13 @@ class _MiniStatusText extends StatelessWidget {
       fontSize: 10,
       fontWeight: FontWeight.w500,
     );
-    if (controller.status != IsometrikCallStatus.connected) {
+    if (controller.status != IsometrikCallStatus.connected ||
+        controller.isReconnecting) {
+      final strings = IsometrikCallThemeScope.stringsOf(context);
       return Text(
-        _statusLabel(
-          controller.status,
-          IsometrikCallThemeScope.stringsOf(context),
-        ),
+        controller.isReconnecting
+            ? strings.reconnecting
+            : _statusLabel(controller.status, strings),
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
         style: style,

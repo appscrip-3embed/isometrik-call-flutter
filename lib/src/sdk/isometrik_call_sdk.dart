@@ -365,6 +365,15 @@ class IsometrikCallSdk {
   /// CallKit has no system UI, so Accept / Decline must come from Flutter.
   bool get usesInAppIncomingUi => _skipIosCallKit;
 
+  /// Android with `onShowIncomingCall`: [IsometrikIncomingCallPage] for a
+  /// ringing call (WhatsApp style), next to the notification. Native still
+  /// rings and times the call out; Answer / Decline go through it.
+  bool get _androidInAppIncoming =>
+      defaultTargetPlatform == TargetPlatform.android &&
+      _onShowIncomingCall != null;
+
+  bool get _showsInAppIncoming => usesInAppIncomingUi || _androidInAppIncoming;
+
   Future<bool> _canMakeOutgoingNativeCall() async {
     if (_skipIosCallKit) return true;
     return native.canMakeOutgoingCall();
@@ -1476,6 +1485,10 @@ class IsometrikCallSdk {
           cfg.callHangupTimeOnNoAnswerSeconds,
         );
       }
+      // Show the incoming screen before the network round trip below.
+      if (_showsInAppIncoming) {
+        _presentInAppIncoming(meeting, mid);
+      }
       // Swift: after incoming CallKit succeeds, `publishMessage(.callRingingMessage)`.
       final did = session.deviceId;
       if (did != null) {
@@ -1484,9 +1497,6 @@ class IsometrikCallSdk {
           deviceId: did,
           messageBody: IsometrikPublishMessage.callRinging.rawValue,
         );
-      }
-      if (usesInAppIncomingUi) {
-        _presentInAppIncoming(meeting, mid);
       }
     } catch (e) {
       IsometrikLog.e(_tag, 'reportIncomingCallFromMeeting failed mid=$mid', e);
@@ -1887,10 +1897,14 @@ class IsometrikCallSdk {
   ///
   /// Call after [attachMeetingRouterToMqtt].
   ///
-  /// [onShowIncomingCall] is invoked when a call rings and the SDK has no
-  /// system incoming UI ([usesInAppIncomingUi], i.e. iOS with
-  /// `usePushKit: false`). Show [IsometrikIncomingCallPage]; without this
-  /// callback such calls ring silently.
+  /// [onShowIncomingCall] is invoked when a call rings and the app shows its
+  /// own incoming screen: push [IsometrikIncomingCallPage] (it closes itself
+  /// when the call stops ringing).
+  /// - iOS with `usePushKit: false` ([usesInAppIncomingUi]): required, there
+  ///   is no system UI; without it such calls ring silently.
+  /// - Android: optional. With it, a ringing call gets the full incoming
+  ///   screen (WhatsApp style) and the notification stays silent while the app
+  ///   is in front; without it, calls ring as a notification only.
   void enableAutoCallHandling({
     required void Function(IsometrikCallController controller) onShowCallPage,
     void Function(IsometrikIncomingCall call)? onShowIncomingCall,
@@ -1905,6 +1919,9 @@ class IsometrikCallSdk {
 
     _autoNativeSub?.cancel();
     _autoNativeSub = native.events.listen(_handleAutoNativeEvent);
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      unawaited(native.setInAppIncomingUi(enabled: onShowIncomingCall != null));
+    }
     unawaited(_drainEarlyCallEvents());
   }
 
@@ -1931,6 +1948,9 @@ class IsometrikCallSdk {
     _onShowCallPage = null;
     _onShowIncomingCall = null;
     _clearInAppIncoming();
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      unawaited(native.setInAppIncomingUi(enabled: false));
+    }
   }
 
   Future<void> _handleAutoMqttEvent(IsometrikRoutedMeetingEvent e) async {
@@ -2195,6 +2215,13 @@ class IsometrikCallSdk {
       initiatorName: isGroup && initiator.isNotEmpty ? initiator : null,
     );
     inAppIncomingCall.value = call;
+    if (_androidInAppIncoming) {
+      // Native rings, times out and posts the notification (silently while
+      // the app is in front: this also drops a heads-up already shown).
+      unawaited(native.setInAppIncomingUi(enabled: true));
+      _onShowIncomingCall?.call(call);
+      return;
+    }
     // CallKit's no-answer hangup is off in this mode; time out in Dart.
     _inAppIncomingTimeout?.cancel();
     final seconds =
@@ -2247,6 +2274,12 @@ class IsometrikCallSdk {
     final call = inAppIncomingCall.value;
     if (call == null || call.meetingId != meetingId) return;
     _clearInAppIncoming();
+    // Android: native silences the call and sends `callAnswered`, as the
+    // notification's Answer does, so every engine sees the same answer.
+    if (defaultTargetPlatform == TargetPlatform.android &&
+        await native.answerIncomingCall(callId: meetingId)) {
+      return;
+    }
     await _processCallEvent(
       IsometrikNativeCallEvent(
         type: 'callAnswered',
@@ -2271,6 +2304,16 @@ class IsometrikCallSdk {
     final call = inAppIncomingCall.value;
     if (call == null || call.meetingId != meetingId) return;
     _clearInAppIncoming();
+    if (_androidInAppIncoming) {
+      // Native stops the ringing and sends `callEnded`; its handler rejects.
+      await native.endCurrentCall(
+        callId: meetingId,
+        reason: timedOut
+            ? IsometrikNativeEndReason.unanswered
+            : IsometrikNativeEndReason.local,
+      );
+      return;
+    }
     await _processCallEvent(
       IsometrikNativeCallEvent(
         type: 'callEnded',
@@ -2316,6 +2359,8 @@ class IsometrikCallSdk {
       _resetRuntimeCallState(clearAllReportedIncomingIds: true);
     } else if (e.type == 'callAnswered') {
       // User accepted via CallKit — call accept API and show call page.
+      // Answered from the notification: close the in-app incoming screen.
+      _clearInAppIncoming();
       final pending = _pendingIncomingMeeting;
       _pendingIncomingMeeting = null;
 

@@ -23,8 +23,10 @@ internal object IsometrikEngineRouter {
     }
 
     /**
-     * An Accept intent opens the app. Act on it once, and never on a stale copy
-     * (the Activity re-created, or the app restored from Recents later).
+     * An Accept intent opens the app. Act on it once, never on a stale copy (the
+     * Activity re-created, or the app restored from Recents later), and only when
+     * it carries this ring's token: the launcher Activity is exported, so any app
+     * could send an Accept intent to answer a call and open the microphone.
      */
     fun isFreshAccept(
         postedAtMillis: Long,
@@ -32,10 +34,18 @@ internal object IsometrikEngineRouter {
         launchedFromHistory: Boolean,
         alreadyHandled: Boolean,
         maxAgeMillis: Long,
+        tokenMatches: Boolean,
     ): Boolean {
+        if (!tokenMatches) return false
         if (launchedFromHistory || alreadyHandled) return false
         if (postedAtMillis <= 0L) return false
         val age = nowMillis - postedAtMillis
         return age in 0..maxAgeMillis
+    }
+
+    /** Constant-time comparison of the Accept token. */
+    fun tokensMatch(expected: String?, received: String?): Boolean {
+        if (expected.isNullOrEmpty() || received.isNullOrEmpty()) return false
+        return java.security.MessageDigest.isEqual(expected.toByteArray(), received.toByteArray())
     }
 }

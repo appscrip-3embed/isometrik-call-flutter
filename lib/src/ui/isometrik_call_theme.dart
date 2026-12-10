@@ -260,6 +260,7 @@ class IsometrikCallStrings {
     this.calling = 'Calling…',
     this.ringing = 'Ringing…',
     this.connecting = 'Connecting…',
+    this.reconnecting = 'Reconnecting…',
     this.callEnded = 'Call ended',
     this.you = 'You',
     this.youAreMuted = 'You are muted',
@@ -320,6 +321,10 @@ class IsometrikCallStrings {
   final String calling;
   final String ringing;
   final String connecting;
+
+  /// Connected, but the media connection (yours or the other person's) is
+  /// being restored.
+  final String reconnecting;
   final String callEnded;
 
   /// Label of your own tile.

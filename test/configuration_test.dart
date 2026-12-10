@@ -32,6 +32,9 @@ void main() {
     expect(c.includeCallsInRecents, isTrue);
     expect(c.androidOngoingCallNotification, isTrue);
     expect(c.httpTimeout, const Duration(seconds: 20));
+    // Off: the whole app would be reachable over the lock screen.
+    expect(c.androidShowCallOverLockScreen, isFalse);
+    expect(c.toNativeMap()['androidShowCallOverLockScreen'], isFalse);
   });
 
   test('legacy videoCallOption: false disables video upgrades', () {

@@ -1,3 +1,7 @@
+// Drives LiveKit room events by hand (LiveKit-internal API), for the
+// connection-health tests.
+// ignore_for_file: invalid_use_of_internal_member
+
 import 'dart:async';
 import 'dart:convert';
 
@@ -9,6 +13,11 @@ import 'package:http/testing.dart';
 import 'package:isometrik_flutter_call/isometrik_flutter_call.dart';
 import 'package:isometrik_flutter_call/isometrik_flutter_call_platform_interface.dart';
 import 'package:isometrik_flutter_call/src/api/isometrik_http_client.dart';
+import 'package:livekit_client/livekit_client.dart';
+// A remote participant for room events; LiveKit builds them only from
+// server info.
+// ignore: implementation_imports
+import 'package:livekit_client/src/proto/livekit_models.pb.dart' as lk;
 import 'package:plugin_platform_interface/plugin_platform_interface.dart';
 
 class _FakePlatform extends IsometrikFlutterCallPlatform
@@ -162,5 +171,112 @@ void main() {
     expect(c.status, isNot(IsometrikCallStatus.ended));
     expect(sdk.meetingRouterContext.callDetailsMeetingId, 'grow-1');
     c.dispose();
+  });
+
+  group('connection health', () {
+    setUp(
+      () => IsometrikCallController.peerLostTimeout = const Duration(
+        milliseconds: 50,
+      ),
+    );
+    tearDown(
+      () =>
+          IsometrikCallController.peerLostTimeout = const Duration(seconds: 30),
+    );
+
+    Future<RemoteParticipant> peer(Room room) async =>
+        (await RemoteParticipant.createFromInfo(
+          room: room,
+          info: lk.ParticipantInfo(sid: 'PA_ana', identity: 'ana', name: 'Ana'),
+        )).participant;
+
+    test('network change: "Reconnecting…" until media is back', () async {
+      final room = Room();
+      final c = call('net-1')..debugAttachRoom(room);
+      room.events.emit(
+        ParticipantConnectedEvent(participant: await peer(room)),
+      );
+      await _settle();
+      room.events.emit(const RoomReconnectingEvent());
+      await _settle();
+      expect(c.isReconnecting, isTrue);
+      expect(c.statusText, 'Reconnecting…');
+      room.events.emit(const RoomReconnectedEvent());
+      await _settle();
+      expect(c.isReconnecting, isFalse);
+      expect(c.status, IsometrikCallStatus.connected);
+      c.dispose();
+    });
+
+    test('media room lost: the call ends and leaves', () async {
+      final room = Room();
+      final c = call('lost-1')..debugAttachRoom(room);
+      room.events.emit(
+        ParticipantConnectedEvent(participant: await peer(room)),
+      );
+      // Our own leave: nothing to do.
+      room.events.emit(
+        RoomDisconnectedEvent(reason: DisconnectReason.clientInitiated),
+      );
+      await _settle();
+      expect(c.status, IsometrikCallStatus.connected);
+
+      room.events.emit(
+        RoomDisconnectedEvent(reason: DisconnectReason.serverShutdown),
+      );
+      await _settle();
+      expect(c.status, IsometrikCallStatus.ended);
+      expect(c.endReason, IsometrikCallEndReason.completed);
+      expect(server.count('/meetings/v1/leave'), 1);
+      c.dispose();
+    });
+
+    test('1:1: the other phone drops and does not come back', () async {
+      final room = Room();
+      final c = call('drop-1')..debugAttachRoom(room);
+      final ana = await peer(room);
+      room.events.emit(ParticipantConnectedEvent(participant: ana));
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+      expect(c.status, IsometrikCallStatus.connected, reason: 'peer joined');
+
+      room.events.emit(ParticipantDisconnectedEvent(participant: ana));
+      await _settle();
+      expect(c.isReconnecting, isTrue);
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+      expect(c.status, IsometrikCallStatus.ended);
+      expect(server.count('/meetings/v1/leave'), 1);
+      c.dispose();
+    });
+
+    test('1:1: the other phone comes back in time', () async {
+      final room = Room();
+      final c = call('drop-2')..debugAttachRoom(room);
+      final ana = await peer(room);
+      room.events.emit(ParticipantDisconnectedEvent(participant: ana));
+      await _settle();
+      room.events.emit(ParticipantConnectedEvent(participant: ana));
+      await _settle();
+      expect(c.isReconnecting, isFalse);
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+      expect(c.status, IsometrikCallStatus.connected);
+      c.dispose();
+    });
+
+    test('group call: someone leaving never ends it', () async {
+      final room = Room();
+      final c = IsometrikCallController(
+        sdk: sdk,
+        meetingId: 'grp-1',
+        peerName: 'Team',
+        isOutgoing: true,
+        isGroupCall: true,
+      )..debugAttachRoom(room);
+      final ana = await peer(room);
+      room.events.emit(ParticipantDisconnectedEvent(participant: ana));
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+      expect(c.status, IsometrikCallStatus.connected);
+      expect(c.isReconnecting, isFalse);
+      c.dispose();
+    });
   });
 }

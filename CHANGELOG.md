@@ -37,12 +37,36 @@ aware of:
 * Android: **Answer** on the incoming-call notification now opens the app's
   launcher Activity directly (`PendingIntent.getActivity`); Android 12+
   blocked the old broadcast-then-launch route. Nothing to change in the app.
+* Android: `onShowIncomingCall` (until now iOS-only, for `usePushKit: false`)
+  is also called on Android; if you pass it, Android calls get the in-app
+  incoming screen. Hosts that pass it for iOS only should check that their
+  callback works on Android too.
+* The caller hears ringback as soon as the call is placed, not only once the
+  other phone reports "Ringing".
+* `IsometrikCallStrings.reconnecting` (new, has a default). New platform
+  interface methods `answerIncomingCall` / `setInAppIncomingUi` have default
+  implementations, so custom platform implementations keep compiling.
 * iOS: the plugin's sources moved from `ios/Classes/` to
   `ios/isometrik_flutter_call/Sources/isometrik_flutter_call/` (the Swift
   Package Manager layout). CocoaPods apps: run `pod install` once.
 
 ### Calls
 
+* **Ringback from the first second** — the caller hears ringback as soon as
+  the call is placed (WhatsApp / Teams), also when the other phone is
+  offline or slow to report "Ringing". Video calls ring back on the
+  loudspeaker on Android too.
+* **Android incoming screen** — with `onShowIncomingCall`, a ringing call
+  shows `IsometrikIncomingCallPage` (WhatsApp style); Accept / Decline go
+  through native, so the notification, ringtone, timer and other engines
+  stay in step, and the notification stays silent while the app is in
+  front. `androidShowCallOverLockScreen` (off by default) shows the call
+  over the lock screen. Answering from the notification now also closes the
+  in-app incoming screen (it stayed under the call page).
+* **Connection health** — "Reconnecting…" while media reconnects after a
+  network change (`isReconnecting`); the call ends when the media room is
+  lost for good, and a 1:1 call ends when the other phone drops out and is
+  not back within 30 s (it used to stay open with nobody on the other end).
 * **Android: ringing when the app is closed** —
   `IsometrikCallSdk.handleIncomingCallPush(data)` rings for a high-priority
   FCM data message, in the background isolate of a killed app too: incoming
@@ -115,6 +139,11 @@ aware of:
   `showVideoUpgradeButton` are now honoured.
 
 ### Security & privacy
+
+* Android: an Accept intent must carry the ringing call's random token, kept
+  in app-private storage and inside the notification's immutable
+  `PendingIntent`. The launcher Activity is exported, so without it any app
+  on the phone could answer a call and open the microphone.
 
 * SDK logging goes through `IsometrikLog` (level + sink). RTC tokens, user
   tokens, secrets and license keys are redacted; release builds only log

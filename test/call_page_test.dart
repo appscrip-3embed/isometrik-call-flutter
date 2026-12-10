@@ -118,6 +118,9 @@ void main() {
 
   testWidgets('ringing plays ringback; ending stops it', (tester) async {
     final c = await pumpCall(tester, peerName: 'Cara');
+    // The caller hears ringback as soon as the call is placed.
+    expect(c.status, IsometrikCallStatus.calling);
+    expect(platform.calls, <String>['tone:ringback']);
     sdk.meetingRouterContext.currentUserId = 'me';
     sdk.meetingRouter.bind(sdk.mqtt);
     sdk.mqtt.handlePayload(
@@ -134,8 +137,11 @@ void main() {
     );
     await tester.pump(const Duration(milliseconds: 100));
     expect(c.status, IsometrikCallStatus.ringing);
-    expect(platform.calls, contains('tone:ringback'));
+    // "Ringing" from the other phone keeps the same tone going.
+    expect(platform.calls.where((c) => c == 'tone:ringback'), hasLength(1));
+    expect(platform.calls, isNot(contains('stopTone')));
     await finish(tester, c);
+    expect(platform.calls.last, 'stopTone');
   }, variant: desktop);
 
   testWidgets('group call: participants sheet with "Add people"', (

@@ -217,6 +217,18 @@ class ExampleAppController extends ChangeNotifier {
           ),
         );
       },
+      // Full incoming screen (Android, and iOS without CallKit). It closes
+      // itself when the call is answered, declined or stops ringing.
+      onShowIncomingCall: (IsometrikIncomingCall call) {
+        final context = navigatorKey?.currentContext;
+        if (context == null) {
+          _logApi('Cannot show incoming call: no navigator available');
+          return;
+        }
+        unawaited(
+          IsometrikIncomingCallPage.show(context, sdk: sdk, call: call),
+        );
+      },
     );
   }
 

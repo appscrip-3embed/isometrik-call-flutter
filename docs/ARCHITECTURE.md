@@ -120,6 +120,48 @@ side.
   call id and the time it was posted; `IsometrikEngineRouter.isFreshAccept`
   ignores a copy restored from Recents or re-delivered.
 
+## Design principles in place
+
+- **One facade, stable public API.** Apps use `IsometrikCallSdk`,
+  `IsometrikCallController` and the widgets; repositories, the router and
+  the native bridge sit behind them, so internals can change without
+  breaking apps (checked by building the 0.0.1 example against each release).
+- **Dependency inversion at the edges.** REST goes through
+  `IsometrikHttpClient` (inject an `http.Client`), meetings through
+  `IsometrikMeetingRepository` (swappable, `debugMeetingRepository` in
+  tests), native through `IsometrikFlutterCallPlatform` (federated-plugin
+  interface; new methods get default implementations so custom
+  implementations keep compiling).
+- **Typed results and events.** `IsometrikResult` (sealed success / failure,
+  no exceptions across layers) and `IsometrikRoutedMeetingEvent` (sealed MQTT
+  events) make every case visible to `switch`.
+- **Open for extension.** Theme, strings, page config, sounds, video upgrade
+  mode and logging are configuration; `IsometrikCallController` drives any
+  custom UI.
+- **Pure, tested decisions.** Routing rules that need no platform live in
+  small units with tests: `IsometrikMeetingRouter.route`,
+  `isLocalMemberEvent`, `IsometrikEngineRouter` (Kotlin),
+  `IsometrikCallTonePlayer.streamFor`.
+
+## Scaling the codebase (next steps)
+
+Three classes are larger than they should be: `IsometrikCallSdk` (session,
+REST / MQTT wiring, the incoming and call-waiting state machine, push, call
+log), `IsometrikCallController` (media, audio routes, video upgrade, screen
+share, permissions, tones) and `IsometrikCallPage`. They were left whole for
+1.0.0 on purpose: splitting them moves the most timing-sensitive code right
+before a release that has not been tested on devices yet. Because apps only
+see the facade, they can be split later without breaking anyone. Suggested
+order, each step behind the existing tests:
+
+1. `IncomingCallCoordinator` — incoming, call waiting and native call events
+   out of `IsometrikCallSdk` (add state-machine tests first).
+2. `CallLogRecorder` and `PushIngress` (`handleIncomingCallPush`).
+3. Controller collaborators: `AudioRouteController`,
+   `VideoUpgradeNegotiator`, `ScreenShareController`, `ConnectionMonitor`.
+4. `IsometrikCallPage`: one file per section (header, grid, controls,
+   sheets).
+
 ## Extension points
 
 - **Custom `apiBaseUrl`**: `IsometrikCallConfiguration.apiBaseUrl`.

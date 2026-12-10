@@ -89,9 +89,14 @@ SDKs change. Setup details live in [INTEGRATION.md](../INTEGRATION.md).
 - Android, FCM without a session in the background isolate: the caller does
   not see "Ringing", and a Decline reaches the server only when the app next
   starts (the caller rings until their own timeout).
-- Android has no in-app incoming screen: the call rings as a notification
-  (Answer / Decline; tapping the body answers). On the lock screen the
-  full-screen intent opens the app.
+- Android shows the in-app incoming screen only when the app passes
+  `onShowIncomingCall`; otherwise the call rings as a notification. On a
+  locked phone Accept asks to unlock unless `androidShowCallOverLockScreen`
+  is on (read its privacy note first, INTEGRATION §6.3).
+- MQTT runs at QoS 0 with a clean session (as the Swift SDK): call events
+  published while a phone is reconnecting are lost. The no-answer timer and
+  the 30 s peer check bound the damage; persistent sessions / QoS 1 need the
+  Isometrik broker's support.
 - iOS with `usePushKit: false` rings only while the app is running
   (INTEGRATION §7.0).
 - Calls are not end-to-end encrypted (LiveKit media is encrypted in transit
@@ -124,7 +129,10 @@ platform at least once.
 | Android FCM | app swiped away: rings, Answer opens the call, Decline stops the caller ringing; caller cancels → ringing stops; MQTT and FCM both deliver → rings once; no answer → stops at the configured time |
 | Call waiting | second call while on a call: decline it, accept it (first call ends), the first call ends while the second rings |
 | Audio routes | speaker, earpiece, wired, Bluetooth; switch mid-call |
-| Network | Wi-Fi ↔ mobile mid-call; airplane mode while ending a call (leave is retried) |
+| Tones | ringback starts as soon as you call (other phone off: still rings back); video call ringback on the speaker; busy on decline; end tone |
+| Network | Wi-Fi ↔ mobile mid-call ("Reconnecting…", then back); airplane mode for a minute (call ends); airplane mode while ending a call (leave is retried) |
+| Peer lost | 1:1: kill the other app or turn its network off mid-call → this side ends after 30 s; turn it back on within 30 s → call continues |
+| Android incoming screen | app open: full incoming screen, no heads-up; Accept / Decline on it; Accept from the notification closes it; caller cancels → it closes |
 | History | iOS Recents shows missed / answered elsewhere; `callLog` entries match |
 
 ## 8. Rollout

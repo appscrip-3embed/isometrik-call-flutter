@@ -275,6 +275,33 @@ class IsometrikFlutterCall {
     }
   }
 
+  /// Android: answer the ringing call from the app's incoming screen. `false`
+  /// when native did not take it (unsupported); never throws.
+  Future<bool> answerIncomingCall({required String callId}) async {
+    try {
+      return await IsometrikFlutterCallPlatform.instance.answerIncomingCall(
+        callId: callId,
+      );
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  /// Android: see [IsometrikFlutterCallPlatform.setInAppIncomingUi].
+  Future<void> setInAppIncomingUi({required bool enabled}) async {
+    try {
+      await IsometrikFlutterCallPlatform.instance.setInAppIncomingUi(
+        enabled: enabled,
+      );
+    } on MissingPluginException {
+      return;
+    } on PlatformException {
+      return;
+    }
+  }
+
   /// iOS: native VoIP audio coordinator — stable session + main-runloop watchdog.
   /// **Reuse:** Prefer these over Dart `Future.delayed` when backgrounded / locked.
   Future<void> beginIosVoipCallAudio({

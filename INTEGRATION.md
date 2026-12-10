@@ -386,6 +386,33 @@ PushKit (§6).
   until the user opens it again; that is Android's rule. Some manufacturers
   also stop background apps (docs/PRODUCTION_CHECKLIST.md §4).
 
+### 6.3 Android: incoming call screen and lock screen
+
+Pass `onShowIncomingCall` to `enableAutoCallHandling` and a ringing call gets
+the full incoming screen (caller, photo, Accept / Decline), as in WhatsApp:
+
+```dart
+sdk.enableAutoCallHandling(
+  onShowCallPage: (c) => IsometrikCallPage.show(context, controller: c),
+  onShowIncomingCall: (call) =>
+      IsometrikIncomingCallPage.show(context, sdk: sdk, call: call),
+);
+```
+
+- The page closes itself when the call is answered (here or from the
+  notification), declined, cancelled by the caller or times out.
+- While the app is in front, the incoming notification is posted silently, so
+  no heads-up covers the page. In the background it rings as before.
+- Without `onShowIncomingCall`, Android calls ring as a notification only.
+
+**Lock screen.** By default a call on a locked phone rings as a notification,
+and Accept asks the user to unlock. `androidShowCallOverLockScreen: true`
+shows the app over the lock screen while a call rings or is live (no unlock
+needed, as in WhatsApp) and resets this when it ends. Turn it on only if the
+call page stays on top while the phone is locked: a Flutter app is usually
+one Activity, so leaving or minimizing the call page would show the rest of
+your app without unlocking.
+
 ---
 
 ## 7. Login API (optional)
@@ -399,7 +426,8 @@ final auth = await callSdk.login(email: email, password: password);
 ## 7.0 iOS without CallKit (`usePushKit: false`)
 
 There is no system incoming screen in this mode, so pass `onShowIncomingCall`
-and show the SDK's ringing page:
+and show the SDK's ringing page (the same callback drives Android's incoming
+screen, §6.3):
 
 ```dart
 sdk.enableAutoCallHandling(
@@ -554,11 +582,18 @@ for the same behaviour.
 
 ## 7.7 Sounds, background and Android notifications
 
-- **Sounds** — ringback while the other phone rings, a busy tone when they
+- **Sounds** — ringback from the moment the call is placed until it is
+  answered (also while the other phone is still being reached, as in
+  WhatsApp / Teams; on the loudspeaker for video calls), a busy tone when they
   decline, a short tone when they hang up. Turn any off with
   `callSounds: IsometrikCallSounds(busy: false)` or all with
   `IsometrikCallSounds.none()`. The incoming ringtone is the system one (iOS
   CallKit, Android `androidIncomingRingtoneUri` or the default ringtone).
+- **Network** — when the connection drops, the call screen shows
+  "Reconnecting…" (`IsometrikCallStrings.reconnecting`,
+  `IsometrikCallController.isReconnecting`) while media reconnects. If it
+  cannot, the call ends. On a 1:1 call, if the other phone drops out (crash,
+  no network, battery) and is not back within 30 s, the call ends too.
 - **Background** — the camera pauses when the app goes to the background and
   resumes when it returns; audio continues. Android keeps the microphone
   alive with an "Ongoing call" foreground service whose notification has a
@@ -618,6 +653,7 @@ Release builds log warnings and errors only.
 - [ ] iOS capabilities + plist usage strings  
 - [ ] `registerForVoipPushes` on iOS  
 - [ ] Android: FCM data push → `handleIncomingCallPush`, plus the end push (§6.2)  
+- [ ] Android: `onShowIncomingCall` for the incoming screen; decide on `androidShowCallOverLockScreen` (§6.3)  
 - [ ] `connectMqtt` after session ready  
 - [ ] `attachMeetingRouterToMqtt` + listen to `meetingRouter.events`  
 - [ ] Set `uiMeetingId` / `callAnsweredByDeviceId` from your call UI  

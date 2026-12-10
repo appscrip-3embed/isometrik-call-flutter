@@ -174,6 +174,17 @@ abstract class IsometrikFlutterCallPlatform extends PlatformInterface {
     throw UnimplementedError('stopIncomingRinger() has not been implemented.');
   }
 
+  /// Android: answers the ringing call [callId] from the app's own incoming
+  /// screen. Native silences it and sends `callAnswered`, as the
+  /// notification's Answer does. `false` when not supported (the default),
+  /// so the caller handles the answer itself.
+  Future<bool> answerIncomingCall({required String callId}) async => false;
+
+  /// Android: the app shows its own incoming screen while it is in front, so
+  /// the incoming notification is posted without sound or heads-up then.
+  /// No-op by default.
+  Future<void> setInAppIncomingUi({required bool enabled}) async {}
+
   /// Cancel scheduled hangup timer.
   Future<void> cancelScheduledHangup() {
     throw UnimplementedError(

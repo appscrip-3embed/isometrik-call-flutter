@@ -28,12 +28,16 @@ See **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** for layer diagram and exten
   Teams way (camera just turns on): `videoUpgradeMode`.
 - **Theme and strings** for every colour, font, radius and label
   (`IsometrikCallTheme`, `IsometrikCallStrings`).
-- **Call sounds**: ringback, busy, call ended (`IsometrikCallSounds`).
+- **Call sounds**: ringback from the moment the call is placed, busy, call
+  ended (`IsometrikCallSounds`).
+- **Connection health**: "Reconnecting…" on network changes; calls end
+  cleanly when media is lost or the other phone drops out.
 - **Call log** stream of finished calls, with missed / declined / answered
   elsewhere (`IsometrikCallSdk.callLog`); iOS calls also appear in Recents.
 - **iOS CallKit + PushKit**: incoming / outgoing, call waiting, mute, speaker,
   no-answer hang-up, audio routes (AirPods, car, …), screen share.
-- **Android**: incoming call notification with full-screen intent, ringing
+- **Android**: in-app incoming screen (`onShowIncomingCall`), incoming call
+  notification with full-screen intent, optional lock-screen calls, ringing
   when the app is closed from your FCM data push (`handleIncomingCallPush`),
   ongoing call notification with Hang up (keeps the mic alive in the
   background), audio routes, screen share.

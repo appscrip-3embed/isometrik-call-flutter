@@ -2,6 +2,7 @@ package io.isometrik.isometrik_flutter_call
 
 import android.Manifest
 import android.app.Activity
+import android.app.ActivityManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -23,6 +24,7 @@ import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.util.Log
+import android.view.WindowManager
 import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -80,6 +82,11 @@ class IsometrikFlutterCallPlugin :
         private const val extraCallerName = "callerName"
         private const val extraHasVideo = "hasVideo"
         private const val extraPostedAt = "postedAt"
+        private const val extraAcceptToken = "acceptToken"
+
+        /** App-private storage of the ringing call's Accept token (survives a process restart). */
+        private const val prefsName = "io.isometrik.isometrik_flutter_call"
+        private const val acceptTokenKey = "acceptToken"
         private const val decisionAccept = "accept"
         private const val decisionReject = "reject"
 
@@ -119,6 +126,12 @@ class IsometrikFlutterCallPlugin :
         private var incomingMetadata: Map<String, Any?> = emptyMap()
         private var configuredIncomingRingtoneUri: String? = null
 
+        /** Dart shows its own incoming screen while the app is in front (IsometrikIncomingCallPage). */
+        private var inAppIncomingUi = false
+
+        /** `androidShowCallOverLockScreen`: Activity over the lock screen during a call. */
+        private var showCallOverLockScreen = false
+
         /** Call events no engine could take yet; the next UI engine gets them. */
         private val pendingCallEvents: MutableList<Map<String, Any?>> = mutableListOf()
 
@@ -131,6 +144,45 @@ class IsometrikFlutterCallPlugin :
             plugins.removeAll { it.get() == null }
             return plugins.mapNotNull { it.get() }
         }
+
+        /** The app has a visible, resumed Activity (not locked, not in the background). */
+        private fun isAppInForeground(): Boolean = try {
+            val info = ActivityManager.RunningAppProcessInfo()
+            ActivityManager.getMyMemoryState(info)
+            info.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
+        } catch (_: Throwable) {
+            false
+        }
+
+        /**
+         * With `androidShowCallOverLockScreen`: Activities show over the lock screen
+         * and wake the screen while a call rings or is live, and stop when it ends.
+         */
+        private fun syncLockScreen() {
+            val show = showCallOverLockScreen && (ringingCallId != null || activeCallId != null)
+            for (plugin in livePlugins()) plugin.activity?.let { applyLockScreen(it, show) }
+        }
+
+        private fun applyLockScreen(activity: Activity, show: Boolean) {
+            if (!show && !lockScreenApplied.contains(activity.hashCode())) return
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                    activity.setShowWhenLocked(show)
+                    activity.setTurnScreenOn(show)
+                } else {
+                    @Suppress("DEPRECATION")
+                    val flags = WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                        WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+                    if (show) activity.window.addFlags(flags) else activity.window.clearFlags(flags)
+                }
+                if (show) lockScreenApplied.add(activity.hashCode()) else lockScreenApplied.remove(activity.hashCode())
+            } catch (t: Throwable) {
+                Log.w(logTag, "Could not change lock-screen visibility", t)
+            }
+        }
+
+        /** Activities this plugin made visible over the lock screen (only those are reset). */
+        private val lockScreenApplied = mutableSetOf<Int>()
 
         private fun pickPlugin(uiOnly: Boolean): IsometrikFlutterCallPlugin? {
             val live = livePlugins()
@@ -229,6 +281,22 @@ class IsometrikFlutterCallPlugin :
             }
         }
 
+        /** A new token for this ring's Accept intent; only our PendingIntent carries it. */
+        private fun newAcceptToken(context: Context): String {
+            val token = java.util.UUID.randomUUID().toString()
+            context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+                .edit().putString(acceptTokenKey, token).apply()
+            return token
+        }
+
+        private fun acceptToken(context: Context): String? =
+            context.getSharedPreferences(prefsName, Context.MODE_PRIVATE).getString(acceptTokenKey, null)
+
+        private fun clearAcceptToken(context: Context) {
+            context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+                .edit().remove(acceptTokenKey).apply()
+        }
+
         /** Silences [callId] (or whatever rings) and forgets it as ringing. No events. */
         private fun clearRinging(context: Context?, callId: String?) {
             cancelScheduledHangup()
@@ -237,7 +305,10 @@ class IsometrikFlutterCallPlugin :
             if (callId == null || callId == ringingCallId) {
                 ringingCallId = null
                 ringReporterRef = null
+                // No ringing call: no Accept may act any more.
+                context?.let { clearAcceptToken(it) }
             }
+            syncLockScreen()
         }
 
         private fun setCommunicationMode(context: Context) {
@@ -277,6 +348,7 @@ class IsometrikFlutterCallPlugin :
             setCommunicationMode(context)
             val receiver = routeCallEvent("callAnswered", payload, uiOnly = true)
             notifyRingClosed(id, "answered", except = receiver)
+            syncLockScreen()
         }
 
         private fun declineIncoming(context: Context, callId: String?) {
@@ -292,6 +364,7 @@ class IsometrikFlutterCallPlugin :
                 activeCallId = null
                 outgoingCallId = null
             }
+            syncLockScreen()
         }
 
         /** Notification buttons (broadcast) and the ongoing call's Hang up. Works with no engine attached. */
@@ -367,18 +440,44 @@ class IsometrikFlutterCallPlugin :
         when (call.method) {
             "initialize" -> {
                 configuredIncomingRingtoneUri = call.argument<String>("androidIncomingRingtoneUri")?.trim()
+                showCallOverLockScreen = call.argument<Boolean>("androidShowCallOverLockScreen") ?: false
                 IsometrikNativeStrings.update(call.argument<Any?>("strings"))
+                syncLockScreen()
                 result.success(null)
             }
             "updateUserSession" -> result.success(null)
             "registerForVoipPushes" -> result.success(null)
             "unregisterVoipToken" -> result.success(null)
             "reportIncomingCall" -> handleReportIncomingCall(call, result)
+            "answerIncomingCall" -> {
+                val context = applicationContext ?: activity
+                val callId = call.argument<String>("callId")?.takeIf { it.isNotBlank() }
+                if (context == null || callId == null || (callId != ringingCallId && callId != activeCallId)) {
+                    // Not the call ringing here: Dart answers it itself.
+                    result.success(false)
+                } else {
+                    answerIncoming(context, callId, null, null)
+                    result.success(true)
+                }
+            }
+            "setInAppIncomingUi" -> {
+                inAppIncomingUi = call.argument<Boolean>("enabled") ?: false
+                // The app came to the front while a call rings (e.g. it was rung by the
+                // FCM isolate): drop the heads-up that would cover the in-app screen.
+                if (inAppIncomingUi && ringingCallId != null && ringingCallId == activeCallId &&
+                    isAppInForeground()
+                ) {
+                    showIncomingCallNotification()
+                }
+                result.success(null)
+            }
             "startOutgoingCall" -> handleStartOutgoingCall(call, result)
             "endCurrentCall" -> handleEndCurrentCall(call, result)
             "startCallTone" -> {
                 val tone = call.argument<String>("tone").orEmpty()
-                if (IsometrikCallTonePlayer.play(tone)) {
+                val speaker = call.argument<Boolean>("speaker") ?: false
+                val callAudioActive = audioManager()?.mode == AudioManager.MODE_IN_COMMUNICATION
+                if (IsometrikCallTonePlayer.play(tone, speaker, callAudioActive)) {
                     toneOwnerRef = WeakReference(this)
                     result.success(null)
                 } else {
@@ -511,8 +610,10 @@ class IsometrikFlutterCallPlugin :
         incomingCallerName = incomingDisplayName
         incomingHasVideo = hasVideo
         incomingMetadata = metadata + mapOf("meetingId" to callId)
+        applicationContext?.let { newAcceptToken(it) }
         startIncomingRingtone()
         showIncomingCallNotificationOrRequestPermission()
+        syncLockScreen()
         // Safety net unless given: Dart normally replaces it with the configured time.
         scheduleHangup(ringSeconds)
         sendEvent("incomingCallReported", reported)
@@ -534,7 +635,7 @@ class IsometrikFlutterCallPlugin :
         val metadata = normalizeMetadata(call.argument<Any?>("metadata"))
         activeCallId = callId
         outgoingCallId = callId
-        clearRinging(applicationContext, null)
+        clearRinging(applicationContext, null) // also syncs the lock screen
         sendEvent(
             "outgoingCallStarted",
             mapOf(
@@ -578,6 +679,7 @@ class IsometrikFlutterCallPlugin :
         }
         activeCallId = null
         outgoingCallId = null
+        syncLockScreen()
         result.success(null)
     }
 
@@ -764,6 +866,7 @@ class IsometrikFlutterCallPlugin :
             }
             activeCallId = null
             outgoingCallId = null
+            syncLockScreen()
         }
         hangupRunnable = runnable
         mainHandler.postDelayed(runnable, (seconds * 1000).toLong())
@@ -918,6 +1021,9 @@ class IsometrikFlutterCallPlugin :
         val callKind = if (incomingHasVideo) strings.incomingVideoCall else strings.incomingAudioCall
         val caller = incomingCallerName ?: callKind
         val ringtoneUri = resolveIncomingRingtoneUri()
+        // The app is in front and shows its own incoming screen: no heads-up or
+        // full-screen intent on top of it. The ringtone plays either way.
+        val inApp = inAppIncomingUi && isAppInForeground()
         val builder = NotificationCompat.Builder(context, notificationChannelId)
             .setSmallIcon(android.R.drawable.sym_call_incoming)
             .setContentTitle(callKind)
@@ -931,13 +1037,17 @@ class IsometrikFlutterCallPlugin :
             // Using a fixed notification id would otherwise suppress the sound.
             .setOnlyAlertOnce(false)
             .setContentIntent(acceptPendingIntent)
-            .setFullScreenIntent(launchActivityPendingIntent ?: acceptPendingIntent, true)
 
-        if (ringtoneUri != null) {
-            builder.setSound(ringtoneUri)
+        if (inApp) {
+            builder.setSilent(true)
         } else {
-            // Pre-O fallback when no explicit URI is available.
-            builder.setDefaults(android.app.Notification.DEFAULT_SOUND)
+            builder.setFullScreenIntent(launchActivityPendingIntent ?: acceptPendingIntent, true)
+            if (ringtoneUri != null) {
+                builder.setSound(ringtoneUri)
+            } else {
+                // Pre-O fallback when no explicit URI is available.
+                builder.setDefaults(android.app.Notification.DEFAULT_SOUND)
+            }
         }
 
         builder.addAction(
@@ -975,6 +1085,9 @@ class IsometrikFlutterCallPlugin :
         intent.putExtra(extraCallerName, incomingCallerName)
         intent.putExtra(extraHasVideo, incomingHasVideo)
         intent.putExtra(extraPostedAt, System.currentTimeMillis())
+        // Proves the intent came from this notification (FLAG_IMMUTABLE: nobody
+        // can change it, and other apps cannot read it).
+        intent.putExtra(extraAcceptToken, acceptToken(context) ?: newAcceptToken(context))
         return PendingIntent.getActivity(
             context,
             101 + (callId.hashCode().absoluteValue % 900),
@@ -1234,6 +1347,7 @@ class IsometrikFlutterCallPlugin :
         activityBinding = binding
         binding.addRequestPermissionsResultListener(this)
         binding.addOnNewIntentListener(this)
+        syncLockScreen()
     }
 
     private fun unbindActivity() {
@@ -1260,7 +1374,7 @@ class IsometrikFlutterCallPlugin :
     private fun handleAcceptIntent(intent: Intent?): Boolean {
         if (intent?.action != actionAccept) return false
         val context = applicationContext ?: activity ?: return false
-        val callId = intent.getStringExtra(extraCallId)
+        val callId = intent.getStringExtra(extraCallId)?.takeIf { it.isNotBlank() } ?: return false
         val postedAt = intent.getLongExtra(extraPostedAt, 0L)
         val key = "$callId@$postedAt"
         val fresh = IsometrikEngineRouter.isFreshAccept(
@@ -1269,6 +1383,10 @@ class IsometrikFlutterCallPlugin :
             launchedFromHistory = intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0,
             alreadyHandled = key in handledAcceptKeys,
             maxAgeMillis = maxAcceptAgeMillis,
+            tokenMatches = IsometrikEngineRouter.tokensMatch(
+                acceptToken(context),
+                intent.getStringExtra(extraAcceptToken),
+            ),
         )
         if (!fresh) return false
         handledAcceptKeys.add(key)

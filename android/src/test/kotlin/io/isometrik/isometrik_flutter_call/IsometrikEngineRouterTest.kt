@@ -37,14 +37,26 @@ internal class IsometrikEngineRouterTest {
     fun acceptIntentIsActedOnOnceAndOnlyWhenFresh() {
         val now = 1_000_000L
         val max = 180_000L
-        assertTrue(IsometrikEngineRouter.isFreshAccept(now - 5_000, now, false, false, max))
+        assertTrue(IsometrikEngineRouter.isFreshAccept(now - 5_000, now, false, false, max, true))
         // Re-created Activity / second delivery.
-        assertFalse(IsometrikEngineRouter.isFreshAccept(now - 5_000, now, false, true, max))
+        assertFalse(IsometrikEngineRouter.isFreshAccept(now - 5_000, now, false, true, max, true))
         // Restored from Recents later.
-        assertFalse(IsometrikEngineRouter.isFreshAccept(now - 5_000, now, true, false, max))
-        assertFalse(IsometrikEngineRouter.isFreshAccept(now - max - 1, now, false, false, max))
+        assertFalse(IsometrikEngineRouter.isFreshAccept(now - 5_000, now, true, false, max, true))
+        assertFalse(IsometrikEngineRouter.isFreshAccept(now - max - 1, now, false, false, max, true))
         // No timestamp, or a clock that went backwards.
-        assertFalse(IsometrikEngineRouter.isFreshAccept(0L, now, false, false, max))
-        assertFalse(IsometrikEngineRouter.isFreshAccept(now + 60_000, now, false, false, max))
+        assertFalse(IsometrikEngineRouter.isFreshAccept(0L, now, false, false, max, true))
+        assertFalse(IsometrikEngineRouter.isFreshAccept(now + 60_000, now, false, false, max, true))
+    }
+
+    @Test
+    fun anAcceptWithoutThisRingsTokenIsIgnored() {
+        val now = 1_000_000L
+        // Another app sent the Accept intent to the (exported) launcher Activity.
+        assertFalse(IsometrikEngineRouter.isFreshAccept(now - 5_000, now, false, false, 180_000, false))
+        assertTrue(IsometrikEngineRouter.tokensMatch("a1b2", "a1b2"))
+        assertFalse(IsometrikEngineRouter.tokensMatch("a1b2", "a1b3"))
+        assertFalse(IsometrikEngineRouter.tokensMatch("a1b2", null))
+        assertFalse(IsometrikEngineRouter.tokensMatch(null, null))
+        assertFalse(IsometrikEngineRouter.tokensMatch("", ""))
     }
 }

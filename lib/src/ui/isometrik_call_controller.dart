@@ -289,9 +289,67 @@ class IsometrikCallController extends ChangeNotifier {
     IsometrikCallStatus.calling => 'Calling…',
     IsometrikCallStatus.ringing => 'Ringing…',
     IsometrikCallStatus.connecting => 'Connecting…',
-    IsometrikCallStatus.connected => elapsed,
+    IsometrikCallStatus.connected => isReconnecting ? 'Reconnecting…' : elapsed,
     IsometrikCallStatus.ended => 'Call Ended',
   };
+
+  // ---------------------------------------------------------------------------
+  // Connection health
+  // ---------------------------------------------------------------------------
+
+  /// How long a 1:1 call waits for the other person to (re)join the media
+  /// room before it ends. Covers a crashed, killed or offline phone, which
+  /// sends no "left" event (a normal hang-up ends the call at once).
+  @visibleForTesting
+  static Duration peerLostTimeout = const Duration(seconds: 30);
+
+  bool _selfReconnecting = false;
+  bool _peerDropped = false;
+  Timer? _peerWatchdog;
+
+  /// The connection is being restored: ours (the network changed and media
+  /// is reconnecting) or, on a 1:1 call, the other person's. The call screen
+  /// shows [IsometrikCallStrings.reconnecting] instead of the timer.
+  bool get isReconnecting =>
+      _status == IsometrikCallStatus.connected &&
+      (_selfReconnecting || _peerDropped);
+
+  void _setSelfReconnecting(bool value) {
+    if (_selfReconnecting == value) return;
+    _selfReconnecting = value;
+    _safeNotify();
+  }
+
+  /// 1:1 with nobody else in the room: end the call unless someone joins
+  /// within [peerLostTimeout]. [dropped]: they were there and left.
+  void _armPeerWatchdog({required bool dropped}) {
+    if (isMultiParty || _status != IsometrikCallStatus.connected) return;
+    _peerWatchdog?.cancel();
+    _peerWatchdog = Timer(peerLostTimeout, () {
+      _peerWatchdog = null;
+      if (isMultiParty || _status != IsometrikCallStatus.connected) return;
+      if (_boundRoom?.remoteParticipants.isNotEmpty ?? false) return;
+      IsometrikLog.w(_tag, '[$meetingId] the other person did not come back');
+      _endWith(
+        IsometrikCallEndReason.completed,
+        native: IsometrikNativeEndReason.failed,
+        tone: IsometrikCallTone.ended,
+      );
+    });
+    if (_peerDropped != dropped) {
+      _peerDropped = dropped;
+      _safeNotify();
+    }
+  }
+
+  void _disarmPeerWatchdog() {
+    _peerWatchdog?.cancel();
+    _peerWatchdog = null;
+    if (_peerDropped) {
+      _peerDropped = false;
+      _safeNotify();
+    }
+  }
 
   // ---------------------------------------------------------------------------
   // Audio controls
@@ -634,6 +692,14 @@ class IsometrikCallController extends ChangeNotifier {
       // No widgets binding (pure Dart tests) — nothing to observe.
     }
     unawaited(_updateOngoingCallService());
+    // The caller hears ringback from the moment the call is placed (WhatsApp,
+    // Teams), not only once the other phone reports "Ringing": that report
+    // can be late, or never come when the other phone is offline.
+    if (isOutgoing &&
+        (_status == IsometrikCallStatus.calling ||
+            _status == IsometrikCallStatus.ringing)) {
+      unawaited(_startTone(IsometrikCallTone.ringback));
+    }
 
     _mqttSub = sdk.meetingRouter.events.listen(_onMqttEvent);
     _nativeSub = sdk.native.events.listen(_onNativeEvent);
@@ -945,6 +1011,9 @@ class IsometrikCallController extends ChangeNotifier {
     _iosLiveKitAudioHandoffDone = false;
     _isMinimized = false;
     _tick?.cancel();
+    _peerWatchdog?.cancel();
+    _selfReconnecting = false;
+    _peerDropped = false;
 
     // Leave before anything async: it marks the meeting as ended in the SDK,
     // so the native `callEnded` echo sends no second leave / reject.
@@ -1013,8 +1082,9 @@ class IsometrikCallController extends ChangeNotifier {
     if (!_toneEnabled(tone)) return;
     // Ringback only while still dialling.
     if (tone == IsometrikCallTone.ringback &&
-        _status != IsometrikCallStatus.ringing &&
-        _status != IsometrikCallStatus.calling) {
+        (_toneActive || // Already ringing back: "Ringing" must not restart it.
+            (_status != IsometrikCallStatus.ringing &&
+                _status != IsometrikCallStatus.calling))) {
       return;
     }
     _toneActive = tone == IsometrikCallTone.ringback;
@@ -2108,8 +2178,19 @@ class IsometrikCallController extends ChangeNotifier {
 
   /// Rebuild the call UI as soon as tracks change instead of waiting for the
   /// 1s timer tick, and keep remote screen shares at full quality.
+  /// The media room whose events this controller follows.
+  Room? _boundRoom;
+
+  /// Tests: follow [room]'s events as if media had just connected.
+  @visibleForTesting
+  void debugAttachRoom(Room room) {
+    if (_status != IsometrikCallStatus.connected) _markConnected();
+    _bindRoomListener(room);
+  }
+
   void _bindRoomListener(Room room) {
     unawaited(_roomListener?.dispose());
+    _boundRoom = room;
     final listener = room.createListener();
     _roomListener = listener;
     listener
@@ -2157,7 +2238,25 @@ class IsometrikCallController extends ChangeNotifier {
       })
       // Drives the speaking indicator on camera-off tiles.
       ..on<ActiveSpeakersChangedEvent>((_) => _safeNotify())
+      ..on<RoomReconnectingEvent>((_) => _setSelfReconnecting(true))
+      ..on<RoomReconnectedEvent>((_) => _setSelfReconnecting(false))
+      ..on<RoomDisconnectedEvent>((e) {
+        // Our own leave disposes this listener first, so this is the room
+        // going away under us: LiveKit gave up reconnecting, or the server
+        // closed it.
+        if (e.reason == DisconnectReason.clientInitiated) return;
+        IsometrikLog.w(_tag, '[$meetingId] media room closed: ${e.reason}');
+        final wasConnected = _connectedAt != null;
+        _endWith(
+          wasConnected
+              ? IsometrikCallEndReason.completed
+              : IsometrikCallEndReason.failed,
+          native: IsometrikNativeEndReason.failed,
+          tone: wasConnected ? IsometrikCallTone.ended : null,
+        );
+      })
       ..on<ParticipantConnectedEvent>((e) {
+        _disarmPeerWatchdog();
         if (isMultiParty) {
           _notice(
             IsometrikCallNotice(
@@ -2172,6 +2271,7 @@ class IsometrikCallController extends ChangeNotifier {
       })
       ..on<ParticipantDisconnectedEvent>((e) {
         _screenShareStartedAt.remove(e.participant.identity);
+        if (room.remoteParticipants.isEmpty) _armPeerWatchdog(dropped: true);
         if (isMultiParty) {
           _notice(
             IsometrikCallNotice(
@@ -2185,12 +2285,16 @@ class IsometrikCallController extends ChangeNotifier {
         _safeNotify();
       });
     _seedScreenShares(room);
+    // 1:1: the other person may never arrive (their app died after the
+    // answer). Same timeout, shown as connecting rather than reconnecting.
+    if (room.remoteParticipants.isEmpty) _armPeerWatchdog(dropped: false);
   }
 
   /// Single teardown path for LiveKit media + screen-share resources.
   Future<void> _disconnectMedia() async {
     final listener = _roomListener;
     _roomListener = null;
+    _boundRoom = null;
     await listener?.dispose();
     _screenShareStartedAt.clear();
     await _stopAndroidCaptureService();
@@ -2252,6 +2356,7 @@ class IsometrikCallController extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _tick?.cancel();
+    _peerWatchdog?.cancel();
     _clearVideoUpgradePending();
     _lifecycleListener?.dispose();
     _lifecycleListener = null;
