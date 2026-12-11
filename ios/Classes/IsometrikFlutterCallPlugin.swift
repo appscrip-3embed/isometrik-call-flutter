@@ -302,6 +302,16 @@ public class IsometrikFlutterCallPlugin: NSObject, FlutterPlugin, FlutterStreamH
     case "stopIncomingRinger":
       IsometrikIncomingRinger.shared.stop()
       result(nil)
+    case "startOutgoingRingback":
+      let args = call.arguments as? [String: Any] ?? [:]
+      IsometrikOutgoingRingback.shared.start(
+        hasVideo: args["hasVideo"] as? Bool ?? false,
+        usesCallKit: !isSimulatorEnvironment()
+      )
+      result(nil)
+    case "stopOutgoingRingback":
+      IsometrikOutgoingRingback.shared.stop()
+      result(nil)
     case "getIosPushKitDiagnostics":
       let rows = IsometrikPushKitDiagnosticsStore.read()
       result(Self.sanitizeForStandardMessageCodec(rows))
@@ -338,6 +348,7 @@ public class IsometrikFlutterCallPlugin: NSObject, FlutterPlugin, FlutterStreamH
 
   /// Mirrors `startTheCall()` — report outgoing connected.
   private func reportOutgoingCallConnected(result: @escaping FlutterResult) {
+    IsometrikOutgoingRingback.shared.stop()
     guard outgoingCallUUID != nil || activeCallUUID != nil else {
       result(nil)
       return
@@ -358,6 +369,7 @@ public class IsometrikFlutterCallPlugin: NSObject, FlutterPlugin, FlutterStreamH
     cancelScheduledHangup()
     let work = DispatchWorkItem { [weak self] in
       guard let self else { return }
+      IsometrikOutgoingRingback.shared.stop()
       if let uuid = self.outgoingCallUUID ?? self.activeCallUUID {
         self.endCall(uuid: uuid) {
           self.sendEvent(type: "scheduledHangupFired", payload: [:])
@@ -597,6 +609,7 @@ public class IsometrikFlutterCallPlugin: NSObject, FlutterPlugin, FlutterStreamH
   }
 
   private func endCurrentCall(result: @escaping FlutterResult) {
+    IsometrikOutgoingRingback.shared.stop()
     cancelScheduledHangup()
     guard let uuid = activeCallUUID else {
       result(nil)
@@ -1135,6 +1148,7 @@ extension IsometrikFlutterCallPlugin: PKPushRegistryDelegate {
 
 extension IsometrikFlutterCallPlugin: CXProviderDelegate {
   public func providerDidReset(_ provider: CXProvider) {
+    IsometrikOutgoingRingback.shared.stop()
     IsometrikVoipAudioCoordinator.shared.endCall()
     nativeCallKitReported = false
     callIdByUUID.removeAll()
@@ -1164,6 +1178,7 @@ extension IsometrikFlutterCallPlugin: CXProviderDelegate {
   }
 
   public func provider(_ provider: CXProvider, perform action: CXEndCallAction) {
+    IsometrikOutgoingRingback.shared.stop()
     IsometrikVoipAudioCoordinator.shared.endCall()
     let endedCallId = callIdForAction(uuid: action.callUUID)
     sendEvent(type: "callEnded", payload: ["callId": endedCallId as Any])
@@ -1208,12 +1223,15 @@ extension IsometrikFlutterCallPlugin: CXProviderDelegate {
       hasVideo: activeCallHasVideo,
       preferSpeaker: activeCallHasVideo
     )
+    // Caller ringback waits for this when Dart started it before CallKit activated audio.
+    IsometrikOutgoingRingback.shared.audioSessionActivated()
     sendEvent(type: "callAudioSessionActivated", payload: [
       "reason": "callKit",
     ])
   }
 
   public func provider(_ provider: CXProvider, didDeactivate audioSession: AVAudioSession) {
+    IsometrikOutgoingRingback.shared.audioSessionDeactivated()
     RTCAudioSession.sharedInstance().audioSessionDidDeactivate(audioSession)
   }
 }

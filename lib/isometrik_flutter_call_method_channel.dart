@@ -151,6 +151,18 @@ class MethodChannelIsometrikFlutterCall extends IsometrikFlutterCallPlatform {
   }
 
   @override
+  Future<void> startOutgoingRingback({bool hasVideo = false}) async {
+    await methodChannel.invokeMethod<void>('startOutgoingRingback', {
+      'hasVideo': hasVideo,
+    });
+  }
+
+  @override
+  Future<void> stopOutgoingRingback() async {
+    await methodChannel.invokeMethod<void>('stopOutgoingRingback');
+  }
+
+  @override
   Future<void> beginIosVoipCallAudio({
     bool hasVideo = false,
     bool preferSpeaker = false,

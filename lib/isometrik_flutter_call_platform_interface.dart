@@ -132,6 +132,22 @@ abstract class IsometrikFlutterCallPlatform extends PlatformInterface {
     throw UnimplementedError('stopIncomingRinger() has not been implemented.');
   }
 
+  /// Caller side: looping ringback tone while an outgoing call is calling /
+  /// ringing. Plays on the call's audio route (earpiece for audio calls,
+  /// speaker for video calls).
+  Future<void> startOutgoingRingback({bool hasVideo = false}) {
+    throw UnimplementedError(
+      'startOutgoingRingback() has not been implemented.',
+    );
+  }
+
+  /// Stops [startOutgoingRingback]. Safe to call when idle.
+  Future<void> stopOutgoingRingback() {
+    throw UnimplementedError(
+      'stopOutgoingRingback() has not been implemented.',
+    );
+  }
+
   /// Cancel scheduled hangup timer.
   Future<void> cancelScheduledHangup() {
     throw UnimplementedError(

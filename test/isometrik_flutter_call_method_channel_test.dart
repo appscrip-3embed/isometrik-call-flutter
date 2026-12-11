@@ -42,4 +42,15 @@ void main() {
     expect(v, isTrue);
     expect(log.single.method, 'wasCallKitReportedNatively');
   });
+
+  test('startOutgoingRingback sends hasVideo', () async {
+    await platform.startOutgoingRingback(hasVideo: true);
+    expect(log.single.method, 'startOutgoingRingback');
+    expect(log.single.arguments, <String, dynamic>{'hasVideo': true});
+  });
+
+  test('stopOutgoingRingback delegates to method channel', () async {
+    await platform.stopOutgoingRingback();
+    expect(log.single.method, 'stopOutgoingRingback');
+  });
 }

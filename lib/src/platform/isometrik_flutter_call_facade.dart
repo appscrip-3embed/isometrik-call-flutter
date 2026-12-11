@@ -170,6 +170,30 @@ class IsometrikFlutterCall {
     }
   }
 
+  /// Caller-side ringback while an outgoing call waits for pickup.
+  /// Never throws — a missing tone must not block the call.
+  Future<void> startOutgoingRingback({bool hasVideo = false}) async {
+    try {
+      await IsometrikFlutterCallPlatform.instance.startOutgoingRingback(
+        hasVideo: hasVideo,
+      );
+    } on MissingPluginException {
+      return;
+    } on PlatformException {
+      return;
+    }
+  }
+
+  Future<void> stopOutgoingRingback() async {
+    try {
+      await IsometrikFlutterCallPlatform.instance.stopOutgoingRingback();
+    } on MissingPluginException {
+      return;
+    } on PlatformException {
+      return;
+    }
+  }
+
   /// iOS: native VoIP audio coordinator — stable session + main-runloop watchdog.
   /// **Reuse:** Prefer these over Dart `Future.delayed` when backgrounded / locked.
   Future<void> beginIosVoipCallAudio({

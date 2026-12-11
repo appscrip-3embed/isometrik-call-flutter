@@ -411,6 +411,9 @@ class IsometrikCallController extends ChangeNotifier {
   bool _endedCleanupStarted = false;
   bool _disposed = false;
 
+  /// Native caller ringback is playing (outgoing call not yet picked up).
+  bool _ringbackOn = false;
+
   /// Dedupes overlapping [refreshIosAudioAfterAppForegrounded] / `iosAppBecameActive` bursts.
   DateTime? _lastIosForegroundAudioRefresh;
 
@@ -436,6 +439,7 @@ class IsometrikCallController extends ChangeNotifier {
       );
     }
     unawaited(refreshAudioRoutes());
+    _syncOutgoingRingback();
 
     // Optional SDK-level preflight so iOS system permission prompts can be
     // shown as soon as call intent starts (outgoing create / incoming accept).
@@ -613,10 +617,29 @@ class IsometrikCallController extends ChangeNotifier {
   void _setStatus(IsometrikCallStatus s) {
     if (_status == s || _status == IsometrikCallStatus.ended) return;
     _status = s;
+    _syncOutgoingRingback();
     if (s == IsometrikCallStatus.ended) {
       unawaited(_cleanupAfterEnded());
     }
     notifyListeners();
+  }
+
+  /// Caller hears a ringback tone while the outgoing call is calling /
+  /// ringing. Stops on connected (before LiveKit takes the audio session) and
+  /// on ended (declined, cancelled, no-answer timeout, remote end).
+  void _syncOutgoingRingback() {
+    final shouldRing =
+        isOutgoing &&
+        !_disposed &&
+        (_status == IsometrikCallStatus.calling ||
+            _status == IsometrikCallStatus.ringing);
+    if (shouldRing == _ringbackOn) return;
+    _ringbackOn = shouldRing;
+    if (shouldRing) {
+      unawaited(sdk.native.startOutgoingRingback(hasVideo: hasVideo));
+    } else {
+      unawaited(sdk.native.stopOutgoingRingback());
+    }
   }
 
   Future<void> _cleanupAfterEnded() async {
@@ -1680,6 +1703,7 @@ class IsometrikCallController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _syncOutgoingRingback();
     _tick?.cancel();
     _audioRoutesRefreshTimer?.cancel();
     _membersRefetchTimer?.cancel();

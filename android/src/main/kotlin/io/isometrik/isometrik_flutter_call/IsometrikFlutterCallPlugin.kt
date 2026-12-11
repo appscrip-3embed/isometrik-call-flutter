@@ -13,6 +13,7 @@ import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import android.media.MediaPlayer
 import android.media.Ringtone
 import android.media.RingtoneManager
 import android.net.Uri
@@ -66,6 +67,9 @@ class IsometrikFlutterCallPlugin :
     private val mainHandler = Handler(Looper.getMainLooper())
     private var incomingRingtone: Ringtone? = null
     private var incomingVibrator: Vibrator? = null
+    private var outgoingRingback: MediaPlayer? = null
+    // Audio mode before an audio-call ringback switched to MODE_IN_COMMUNICATION.
+    private var modeBeforeRingback: Int? = null
     private var applicationContext: Context? = null
     private var incomingCallerName: String? = null
     private var incomingHasVideo: Boolean = false
@@ -127,6 +131,14 @@ class IsometrikFlutterCallPlugin :
             // (`Hardware.selectAudioOutput`) so the two never fight over the route.
             "setAudioRoute" -> result.success(null)
             "reportOutgoingCallConnected" -> handleReportOutgoingCallConnected(result)
+            "startOutgoingRingback" -> {
+                startOutgoingRingback(call.argument<Boolean>("hasVideo") ?: false)
+                result.success(null)
+            }
+            "stopOutgoingRingback" -> {
+                stopOutgoingRingback()
+                result.success(null)
+            }
             "scheduleHangup" -> handleScheduleHangup(call, result)
             "cancelScheduledHangup" -> {
                 cancelScheduledHangup()
@@ -241,6 +253,7 @@ class IsometrikFlutterCallPlugin :
 
     private fun handleEndCurrentCall(result: Result) {
         cancelScheduledHangup()
+        stopOutgoingRingback()
         stopIncomingRingtone()
         cancelIncomingCallNotification()
         if (activeCallId != null) {
@@ -401,6 +414,7 @@ class IsometrikFlutterCallPlugin :
     }
 
     private fun handleReportOutgoingCallConnected(result: Result) {
+        stopOutgoingRingback()
         stopIncomingRingtone()
         cancelIncomingCallNotification()
         sendEvent("outgoingCallConnected", mapOf("callId" to (outgoingCallId ?: activeCallId)))
@@ -417,6 +431,7 @@ class IsometrikFlutterCallPlugin :
     private fun scheduleHangup(seconds: Double) {
         cancelScheduledHangup()
         val runnable = Runnable {
+            stopOutgoingRingback()
             stopIncomingRingtone()
             cancelIncomingCallNotification()
             sendEvent("scheduledHangupFired", emptyMap<String, Any>())
@@ -487,6 +502,60 @@ class IsometrikFlutterCallPlugin :
                 Log.e(logTag, "startIncomingRingtone failed", t)
                 incomingRingtone = null
             }
+        }
+    }
+
+    // Caller-side ringback while an outgoing call waits for pickup. Audio calls
+    // switch to MODE_IN_COMMUNICATION so the tone plays from the earpiece; video
+    // calls keep the current mode (loudspeaker). LiveKit's AudioSwitch sets the
+    // mode again when media connects, so restoring it on stop is safe.
+    private fun startOutgoingRingback(hasVideo: Boolean) {
+        stopOutgoingRingback()
+        val context = applicationContext ?: activity ?: return
+        try {
+            if (!hasVideo) {
+                audioManager()?.let { am ->
+                    modeBeforeRingback = am.mode
+                    am.mode = AudioManager.MODE_IN_COMMUNICATION
+                }
+            }
+            val afd = context.resources.openRawResourceFd(R.raw.isometrik_ringback)
+            val player = MediaPlayer()
+            outgoingRingback = player
+            player.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION_SIGNALLING)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+            )
+            afd.use { player.setDataSource(it.fileDescriptor, it.startOffset, it.length) }
+            player.isLooping = true
+            player.prepare()
+            player.start()
+        } catch (t: Throwable) {
+            Log.e(logTag, "startOutgoingRingback failed", t)
+            stopOutgoingRingback()
+        }
+    }
+
+    private fun stopOutgoingRingback() {
+        outgoingRingback?.let { player ->
+            try {
+                player.stop()
+            } catch (_: Throwable) {
+                // Not started / already stopped.
+            }
+            player.release()
+        }
+        outgoingRingback = null
+        val previousMode = modeBeforeRingback ?: return
+        modeBeforeRingback = null
+        try {
+            audioManager()?.let { am ->
+                if (am.mode == AudioManager.MODE_IN_COMMUNICATION) am.mode = previousMode
+            }
+        } catch (t: Throwable) {
+            Log.w(logTag, "Could not restore audio mode after ringback", t)
         }
     }
 
@@ -881,6 +950,7 @@ class IsometrikFlutterCallPlugin :
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         cancelScheduledHangup()
+        stopOutgoingRingback()
         stopIncomingRingtone()
         cancelIncomingCallNotification()
         unregisterIncomingActionReceiver()
