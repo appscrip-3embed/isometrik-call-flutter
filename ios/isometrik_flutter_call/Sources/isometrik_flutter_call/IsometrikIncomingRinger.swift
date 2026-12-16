@@ -87,9 +87,15 @@ final class IsometrikIncomingRinger {
     }
   }
 
-  /// `Assets/*.m4a` ships in the `isometrik_flutter_call_sounds` resource bundle
-  /// (see podspec). Works for static and dynamic framework linkage.
+  /// The ringtone ships in the Swift package's resource bundle, or with
+  /// CocoaPods in the `isometrik_flutter_call_sounds` bundle (see podspec).
+  /// Works for static and dynamic framework linkage.
   private static func ringtoneURL() -> URL? {
+    #if SWIFT_PACKAGE
+      if let url = Bundle.module.url(forResource: "isometrik_ringtone", withExtension: "m4a") {
+        return url
+      }
+    #endif
     let candidates = [Bundle(for: IsometrikIncomingRinger.self), Bundle.main]
     for base in candidates {
       if let bundleURL = base.url(forResource: "isometrik_flutter_call_sounds", withExtension: "bundle"),

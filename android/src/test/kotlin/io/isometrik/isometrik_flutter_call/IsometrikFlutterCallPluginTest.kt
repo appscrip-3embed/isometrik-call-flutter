@@ -2,26 +2,57 @@ package io.isometrik.isometrik_flutter_call
 
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import org.mockito.ArgumentMatchers.anyString
+import org.mockito.ArgumentMatchers.isNull
 import org.mockito.Mockito
 import kotlin.test.Test
 
 /*
- * This demonstrates a simple unit test of the Kotlin portion of this plugin's implementation.
- *
- * Once you have built the plugin's example app, you can run these tests from the command
- * line by running `./gradlew testDebugUnitTest` in the `example/android/` directory, or
- * you can run them directly from IDEs that support JUnit such as Android Studio.
+ * JVM unit tests for the Kotlin side. Run from `example/android/` with
+ * `./gradlew :isometrik_flutter_call:testDebugUnitTest`.
  */
-
 internal class IsometrikFlutterCallPluginTest {
-    @Test
-    fun onMethodCall_getPlatformVersion_returnsExpectedValue() {
+    private fun call(method: String, args: Any? = null): MethodChannel.Result {
         val plugin = IsometrikFlutterCallPlugin()
+        val result: MethodChannel.Result = Mockito.mock(MethodChannel.Result::class.java)
+        plugin.onMethodCall(MethodCall(method, args), result)
+        return result
+    }
 
-        val call = MethodCall("getPlatformVersion", null)
-        val mockResult: MethodChannel.Result = Mockito.mock(MethodChannel.Result::class.java)
-        plugin.onMethodCall(call, mockResult)
+    @Test
+    fun unknownMethod_isNotImplemented() {
+        Mockito.verify(call("getPlatformVersion")).notImplemented()
+    }
 
-        Mockito.verify(mockResult).success("Android " + android.os.Build.VERSION.RELEASE)
+    @Test
+    fun iosOnlyMethods_succeedAsNoOps() {
+        for (method in listOf("registerForVoipPushes", "iosEndVoipCallAudio", "clearIosPushKitDiagnostics")) {
+            Mockito.verify(call(method)).success(null)
+        }
+    }
+
+    @Test
+    fun reportIncomingCall_requiresCallerAndCallId() {
+        Mockito.verify(call("reportIncomingCall", mapOf("callerName" to "")))
+            .error(Mockito.eq("invalid_args"), anyString(), isNull())
+    }
+
+    @Test
+    fun startCallTone_rejectsUnknownTone() {
+        Mockito.verify(call("startCallTone", mapOf("tone" to "fanfare")))
+            .error(Mockito.eq("invalid_args"), anyString(), isNull())
+    }
+
+    @Test
+    fun endCurrentCall_withoutActiveCall_succeeds() {
+        Mockito.verify(call("endCurrentCall", mapOf("reason" to "remoteEnded"))).success(null)
+    }
+
+    @Test
+    fun nativeStrings_fallBackToEnglishAndIgnoreBlanks() {
+        IsometrikNativeStrings.update(mapOf("hangUp" to "Raccrocher", "accept" to " "))
+        kotlin.test.assertEquals("Raccrocher", IsometrikNativeStrings.hangUp)
+        kotlin.test.assertEquals("Answer", IsometrikNativeStrings.accept)
+        IsometrikNativeStrings.update(emptyMap<String, String>())
     }
 }

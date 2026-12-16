@@ -102,7 +102,10 @@ class _SearchUsersPageState extends State<SearchUsersPage> {
                           style: const TextStyle(fontSize: 12),
                         ),
                         trailing: sel
-                            ? const Icon(Icons.check_circle, color: Colors.green)
+                            ? const Icon(
+                                Icons.check_circle,
+                                color: Colors.green,
+                              )
                             : const Icon(Icons.circle_outlined),
                         onTap: () => _toggle(u),
                       );
@@ -116,9 +119,9 @@ class _SearchUsersPageState extends State<SearchUsersPage> {
                 width: double.infinity,
                 child: FilledButton(
                   onPressed: () {
-                    Navigator.of(
-                      context,
-                    ).pop<List<IsometrikDirectoryUser>>(List<IsometrikDirectoryUser>.from(_selected));
+                    Navigator.of(context).pop<List<IsometrikDirectoryUser>>(
+                      List<IsometrikDirectoryUser>.from(_selected),
+                    );
                   },
                   child: const Text('Done'),
                 ),

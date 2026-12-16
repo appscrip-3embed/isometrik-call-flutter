@@ -1,4 +1,5 @@
 export 'audio_route.dart';
+export 'call_log.dart';
 export 'enums.dart';
 export 'incoming_call.dart';
 export 'meeting.dart';

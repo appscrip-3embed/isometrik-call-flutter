@@ -50,6 +50,18 @@ class ExampleAppController extends ChangeNotifier {
 
   bool loginBusy = false;
 
+  /// Newest first: every call the SDK finished (outgoing, incoming, missed).
+  final List<IsometrikCallLogEntry> recentCalls = <IsometrikCallLogEntry>[];
+  StreamSubscription<IsometrikCallLogEntry>? _callLogSub;
+
+  void _listenToCallLog() {
+    _callLogSub ??= sdk.callLog.listen((IsometrikCallLogEntry entry) {
+      recentCalls.insert(0, entry);
+      if (recentCalls.length > 50) recentCalls.removeLast();
+      notifyListeners();
+    });
+  }
+
   void _logApi(String line) {
     debugPrint('[Isometrik HTTP] $line');
     final stamp = DateTime.now().toIso8601String();
@@ -114,7 +126,9 @@ class ExampleAppController extends ChangeNotifier {
       await prefs.setString(_kUserToken, userToken);
       await prefs.setString(_kEmail, email);
     } catch (e, st) {
-      _logApi('Persist session failed (session still active in memory): $e\n$st');
+      _logApi(
+        'Persist session failed (session still active in memory): $e\n$st',
+      );
     }
   }
 
@@ -127,6 +141,7 @@ class ExampleAppController extends ChangeNotifier {
       apiDebugLog: _logApi,
       apiDebugLogIncludeSecrets: kDemoHttpLogFullSecrets,
     );
+    _listenToCallLog();
     sdkReady = true;
   }
 
@@ -144,10 +159,7 @@ class ExampleAppController extends ChangeNotifier {
       final uid = prefs.getString(_kUserId);
       final token = prefs.getString(_kUserToken);
       signedInEmail = prefs.getString(_kEmail);
-      if (uid != null &&
-          token != null &&
-          uid.isNotEmpty &&
-          token.isNotEmpty) {
+      if (uid != null && token != null && uid.isNotEmpty && token.isNotEmpty) {
         await sdk.updateUserSession(userId: uid, userToken: token);
         authSession = IsometrikAuthSession(
           userToken: token,
@@ -200,9 +212,21 @@ class ExampleAppController extends ChangeNotifier {
           MaterialPageRoute<void>(
             builder: (_) => IsometrikCallPage(
               controller: controller,
-              config: const IsometrikCallPageConfig(showMeetingIdDebug: true),
+              config: kDemoCallPageConfig,
             ),
           ),
+        );
+      },
+      // Full incoming screen (Android, and iOS without CallKit). It closes
+      // itself when the call is answered, declined or stops ringing.
+      onShowIncomingCall: (IsometrikIncomingCall call) {
+        final context = navigatorKey?.currentContext;
+        if (context == null) {
+          _logApi('Cannot show incoming call: no navigator available');
+          return;
+        }
+        unawaited(
+          IsometrikIncomingCallPage.show(context, sdk: sdk, call: call),
         );
       },
     );
@@ -285,17 +309,6 @@ class ExampleAppController extends ChangeNotifier {
     }
   }
 
-  Future<IsometrikMeeting?> joinMeetingAndStartNative(String meetingId) async {
-    final r = await sdk.joinMeeting(meetingId: meetingId);
-    switch (r) {
-      case IsometrikSuccess(:final data):
-        return data;
-      case IsometrikFailure(:final error):
-        _logApi('joinMeeting failed: $error');
-        return null;
-    }
-  }
-
   /// Swift `ISMCallMeetingViewModel.fetchUsers(searchTag:)`.
   Future<List<IsometrikDirectoryUser>> searchUsers(String searchTag) async {
     final r = await sdk.auth.fetchUsers(searchTag: searchTag);
@@ -308,27 +321,9 @@ class ExampleAppController extends ChangeNotifier {
     }
   }
 
-  Future<IsometrikMeeting?> createMeetingWithMembers({
-    required List<String> memberIds,
-    required String meetingTitle,
-    required IsometrikLiveCallType callType,
-  }) async {
-    final r = await sdk.createMeetingWithMembers(
-      memberIds: memberIds,
-      meetingDescription: meetingTitle,
-      callType: callType,
-    );
-    switch (r) {
-      case IsometrikSuccess(:final data):
-        return data;
-      case IsometrikFailure(:final error):
-        _logApi('createMeetingWithMembers failed: $error');
-        return null;
-    }
-  }
-
   @override
   void dispose() {
+    unawaited(_callLogSub?.cancel());
     unawaited(sdk.dispose());
     super.dispose();
   }

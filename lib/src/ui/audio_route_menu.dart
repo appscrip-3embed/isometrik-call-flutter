@@ -23,6 +23,8 @@ Future<IsometrikAudioRoute?> _showAudioRouteMenu({
   required GlobalKey anchorKey,
   required List<IsometrikAudioRoute> routes,
   required bool isVideoCall,
+  required IsometrikCallTheme theme,
+  required IsometrikCallStrings strings,
 }) {
   final visible = <IsometrikAudioRoute>[
     for (final r in routes)
@@ -45,11 +47,15 @@ Future<IsometrikAudioRoute?> _showAudioRouteMenu({
   return showGeneralDialog<IsometrikAudioRoute>(
     context: context,
     barrierDismissible: true,
-    barrierLabel: 'Audio output',
+    barrierLabel: strings.audioOutput,
     barrierColor: Colors.transparent,
     transitionDuration: const Duration(milliseconds: 160),
     pageBuilder: (BuildContext dialogContext, _, _) =>
-        _AudioRouteMenu(anchor: anchor, routes: visible),
+        IsometrikCallThemeScope.wrap(
+          theme: theme,
+          strings: strings,
+          child: _AudioRouteMenu(anchor: anchor, routes: visible),
+        ),
     transitionBuilder: (_, Animation<double> animation, _, Widget child) {
       final curved = CurvedAnimation(
         parent: animation,
@@ -85,8 +91,8 @@ class _AudioRouteMenu extends StatelessWidget {
         anchor ??
         Rect.fromCenter(
           center: Offset(screen.width / 2, screen.height - padding.bottom - 60),
-          width: _kControlButtonSize,
-          height: _kControlButtonSize,
+          width: IsometrikCallThemeScope.of(context).controlButtonSize,
+          height: IsometrikCallThemeScope.of(context).controlButtonSize,
         );
     final left = (a.center.dx - _width / 2)
         .clamp(12.0, math.max(12.0, screen.width - _width - 12))
@@ -105,7 +111,9 @@ class _AudioRouteMenu extends StatelessWidget {
             child: BackdropFilter(
               filter: ImageFilter.blur(sigmaX: 30, sigmaY: 30),
               child: Material(
-                color: const Color(0xD9343436),
+                color: IsometrikCallThemeScope.of(
+                  context,
+                ).surfaceColor.withValues(alpha: 0.88),
                 child: Padding(
                   padding: const EdgeInsets.symmetric(vertical: 6),
                   child: Column(
@@ -124,16 +132,18 @@ class _AudioRouteMenu extends StatelessWidget {
   }
 
   Widget _row(BuildContext context, IsometrikAudioRoute route) {
+    final theme = IsometrikCallThemeScope.of(context);
+    final s = IsometrikCallThemeScope.stringsOf(context);
     final name = route.name.trim().isNotEmpty
         ? route.name.trim()
         : switch (route.type) {
-            IsometrikAudioRouteType.receiver => 'Phone',
-            IsometrikAudioRouteType.speaker => 'Speaker',
-            IsometrikAudioRouteType.bluetooth => 'Bluetooth',
-            IsometrikAudioRouteType.wired => 'Headphones',
-            IsometrikAudioRouteType.car => 'Car audio',
-            IsometrikAudioRouteType.airplay => 'AirPlay',
-            IsometrikAudioRouteType.unknown => 'Audio output',
+            IsometrikAudioRouteType.receiver => s.audioRoutePhone,
+            IsometrikAudioRouteType.speaker => s.audioRouteSpeaker,
+            IsometrikAudioRouteType.bluetooth => s.audioRouteBluetooth,
+            IsometrikAudioRouteType.wired => s.audioRouteHeadphones,
+            IsometrikAudioRouteType.car => s.audioRouteCar,
+            IsometrikAudioRouteType.airplay => s.audioRouteAirPlay,
+            IsometrikAudioRouteType.unknown => s.audioOutput,
           };
     return InkWell(
       onTap: () => Navigator.of(context).pop(route),
@@ -144,25 +154,25 @@ class _AudioRouteMenu extends StatelessWidget {
             SizedBox(
               width: 44,
               child: route.isSelected
-                  ? const Icon(
+                  ? Icon(
                       Icons.check_rounded,
-                      color: Colors.white,
+                      color: theme.accentColor,
                       size: 20,
                     )
                   : null,
             ),
-            Icon(_audioRouteIcon(route.type), color: Colors.white, size: 24),
+            Icon(
+              _audioRouteIcon(route.type),
+              color: theme.onSurfaceColor,
+              size: 24,
+            ),
             const SizedBox(width: 14),
             Expanded(
               child: Text(
                 name,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 17,
-                  fontWeight: FontWeight.w400,
-                ),
+                style: theme.resolvedBodyStyle.copyWith(fontSize: 17),
               ),
             ),
             const SizedBox(width: 16),

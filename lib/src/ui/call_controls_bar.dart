@@ -1,15 +1,8 @@
 part of 'isometrik_call_page.dart';
 
-// WhatsApp-style bottom control bar: one frosted pill, round buttons.
-// Active buttons are off-white with a dark icon; inactive are translucent
-// with a white icon; end-call is red.
-
-const Color _kControlActiveBg = Color(0xFFF4F1EA);
-const Color _kControlActiveFg = Color(0xFF111B21);
-const Color _kControlInactiveBg = Color(0x33FFFFFF);
-const Color _kControlEndBg = Color(0xFFE9184A);
-const Color _kControlBarBg = Color(0x8C3A3A3C);
-const double _kControlButtonSize = 56;
+// Bottom control bar: one frosted pill, round buttons. Colors come from
+// [IsometrikCallTheme]: active buttons use `controlActiveColor`, inactive
+// `controlColor`, end call `dangerColor`.
 
 class _CallControlBar extends StatelessWidget {
   const _CallControlBar({required this.items});
@@ -18,6 +11,7 @@ class _CallControlBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final theme = IsometrikCallThemeScope.of(context);
     return Center(
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 420),
@@ -28,7 +22,7 @@ class _CallControlBar extends StatelessWidget {
             child: Container(
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
               decoration: BoxDecoration(
-                color: _kControlBarBg,
+                color: theme.controlBarColor,
                 borderRadius: BorderRadius.circular(44),
               ),
               child: Row(
@@ -81,17 +75,22 @@ class _ControlIconButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final theme = IsometrikCallThemeScope.of(context);
     final bgColor = item.isDanger
-        ? _kControlEndBg
+        ? theme.dangerColor
         : item.isActive
-        ? _kControlActiveBg
-        : _kControlInactiveBg;
-    final iconColor = item.isActive && !item.isDanger
-        ? _kControlActiveFg
-        : Colors.white;
+        ? theme.controlActiveColor
+        : theme.controlColor;
+    final iconColor = item.isDanger
+        ? Colors.white
+        : item.isActive
+        ? theme.controlActiveIconColor
+        : theme.controlIconColor;
 
     return Semantics(
       button: true,
+      enabled: !item.isDisabled,
+      toggled: item.isDanger ? null : item.isActive,
       label: item.semanticLabel,
       child: AnimatedOpacity(
         duration: const Duration(milliseconds: 150),
@@ -104,7 +103,7 @@ class _ControlIconButton extends StatelessWidget {
           child: InkWell(
             onTap: item.isDisabled ? null : item.onTap,
             child: SizedBox.square(
-              dimension: _kControlButtonSize,
+              dimension: theme.controlButtonSize,
               child: Icon(item.icon, color: iconColor, size: 26),
             ),
           ),

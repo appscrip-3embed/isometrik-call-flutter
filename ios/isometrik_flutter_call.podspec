@@ -4,7 +4,7 @@
 #
 Pod::Spec.new do |s|
   s.name             = 'isometrik_flutter_call'
-  s.version          = '0.0.1'
+  s.version          = '1.0.0'
   s.summary          = 'Flutter calling SDK bridge for CallKit/PushKit.'
   s.description      = <<-DESC
 Flutter package that exposes iOS CallKit + PushKit primitives and
@@ -14,21 +14,22 @@ LiveKit-first call controls to Flutter applications.
   s.license          = { :file => '../LICENSE' }
   s.author           = { 'Isometrik' => 'support@isometrik.io' }
   s.source           = { :path => '.' }
-  s.source_files = 'Classes/**/*'
-  # In-app incoming ringtone (iOS without CallKit, `usePushKit: false`).
-  s.resource_bundles = { 'isometrik_flutter_call_sounds' => ['Assets/*.m4a'] }
+  # Same sources as the Swift package (isometrik_flutter_call/Package.swift).
+  s.source_files = 'isometrik_flutter_call/Sources/isometrik_flutter_call/**/*.swift'
+  # In-app incoming ringtone (iOS without CallKit, `usePushKit: false`) and the
+  # privacy manifest (UserDefaults is a required-reason API).
+  s.resource_bundles = {
+    'isometrik_flutter_call_sounds' => ['isometrik_flutter_call/Sources/isometrik_flutter_call/Resources/*.m4a'],
+    'isometrik_flutter_call_privacy' => ['isometrik_flutter_call/Sources/isometrik_flutter_call/PrivacyInfo.xcprivacy'],
+  }
   s.dependency 'Flutter'
-  # Keep in sync with flutter_webrtc’s WebRTC-SDK pin so CallKit can notify RTCAudioSession.
-  s.dependency 'WebRTC-SDK', '150.7871.09'
+  # Same WebRTC-SDK as flutter_webrtc (CallKit notifies its RTCAudioSession).
+  # No version here: flutter_webrtc pins an exact one, and a second pin breaks
+  # `pod install` whenever the two drift apart.
+  s.dependency 'WebRTC-SDK'
   s.platform = :ios, '17.0'
 
   # Flutter.framework does not contain a i386 slice.
   s.pod_target_xcconfig = { 'DEFINES_MODULE' => 'YES', 'EXCLUDED_ARCHS[sdk=iphonesimulator*]' => 'i386' }
   s.swift_version = '5.0'
-
-  # If your plugin requires a privacy manifest, for example if it uses any
-  # required reason APIs, update the PrivacyInfo.xcprivacy file to describe your
-  # plugin's privacy impact, and then uncomment this line. For more information,
-  # see https://developer.apple.com/documentation/bundleresources/privacy_manifest_files
-  # s.resource_bundles = {'isometrik_flutter_call_privacy' => ['Resources/PrivacyInfo.xcprivacy']}
 end

@@ -3,6 +3,7 @@ import 'package:isometrik_flutter_call/isometrik_flutter_call.dart';
 import 'package:provider/provider.dart';
 
 import '../app/example_app_controller.dart';
+import '../config/demo_config.dart';
 import 'search_users_page.dart';
 
 /// Mirrors [Example/CreateMeetingViewController.swift] + member search sheet.
@@ -26,11 +27,9 @@ class _CreateMeetingPageState extends State<CreateMeetingPage> {
   }
 
   IsometrikLiveCallType _resolveCallType() {
-    if (_members.length > 1) {
-      return IsometrikLiveCallType.groupCall;
-    }
-    return _audioOnly
-        ? IsometrikLiveCallType.audioCall
+    if (_audioOnly) return IsometrikLiveCallType.audioCall;
+    return _members.length > 1
+        ? IsometrikLiveCallType.groupCall
         : IsometrikLiveCallType.videoCall;
   }
 
@@ -62,40 +61,30 @@ class _CreateMeetingPageState extends State<CreateMeetingPage> {
     setState(() => _busy = true);
     final c = context.read<ExampleAppController>();
 
-    // Use SDK's startCall for 1:1 calls, or createMeetingWithMembers for group.
     final callType = _resolveCallType();
     IsometrikCallController? controller;
 
     try {
+      // Both create the meeting, start the native call and return a
+      // controller ready for IsometrikCallPage.
       if (_members.length == 1) {
-        // 1:1 call — use SDK convenience which creates meeting + CallKit.
+        final member = _members.first;
         controller = await c.sdk.startCall(
-          memberId: _members.first.userId,
-          memberName: _members.first.userName,
-          memberImageUrl: _members.first.userProfileImageUrl.isNotEmpty
-              ? _members.first.userProfileImageUrl
+          memberId: member.userId,
+          memberName: member.userName,
+          memberImageUrl: member.userProfileImageUrl.isNotEmpty
+              ? member.userProfileImageUrl
               : null,
           callType: callType,
         );
       } else {
-        // Group call — use multi-member API.
-        final ids =
-            _members.map((IsometrikDirectoryUser u) => u.userId).toList();
-        final meeting = await c.createMeetingWithMembers(
-          memberIds: ids,
-          meetingTitle: title,
+        controller = await c.sdk.startGroupCall(
+          memberIds: <String>[
+            for (final IsometrikDirectoryUser u in _members) u.userId,
+          ],
+          groupName: title,
           callType: callType,
         );
-        if (meeting != null && meeting.meetingId != null) {
-          controller = IsometrikCallController(
-            sdk: c.sdk,
-            meetingId: meeting.meetingId!,
-            peerName: _members.map((u) => u.userName).join(', '),
-            isOutgoing: true,
-            hasVideo: callType != IsometrikLiveCallType.audioCall,
-            rtcToken: meeting.rtcToken,
-          );
-        }
       }
     } finally {
       if (mounted) {
@@ -104,9 +93,9 @@ class _CreateMeetingPageState extends State<CreateMeetingPage> {
     }
     if (!mounted) return;
     if (controller == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Create call failed')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('Create call failed')));
       return;
     }
     if (!context.mounted) return;
@@ -115,7 +104,7 @@ class _CreateMeetingPageState extends State<CreateMeetingPage> {
       MaterialPageRoute<void>(
         builder: (_) => IsometrikCallPage(
           controller: controller!,
-          config: const IsometrikCallPageConfig(showMeetingIdDebug: true),
+          config: kDemoCallPageConfig,
         ),
       ),
     );
@@ -123,7 +112,9 @@ class _CreateMeetingPageState extends State<CreateMeetingPage> {
 
   @override
   Widget build(BuildContext context) {
-    final names = _members.map((IsometrikDirectoryUser u) => u.userName).join(', ');
+    final names = _members
+        .map((IsometrikDirectoryUser u) => u.userName)
+        .join(', ');
     return Scaffold(
       appBar: AppBar(title: const Text('New meeting / call')),
       body: ListView(
@@ -151,17 +142,16 @@ class _CreateMeetingPageState extends State<CreateMeetingPage> {
             ),
           ),
           const SizedBox(height: 16),
-          if (_members.length <= 1) ...<Widget>[
-            SwitchListTile(
-              title: const Text('Audio only (1:1)'),
-              value: _audioOnly,
-              onChanged: (bool v) => setState(() => _audioOnly = v),
+          SwitchListTile(
+            title: const Text('Voice call'),
+            subtitle: Text(
+              _members.length > 1
+                  ? 'Group voice call — anyone can turn on video later'
+                  : 'Start without video; switch to video during the call',
             ),
-          ] else
-            const ListTile(
-              title: Text('Group call'),
-              subtitle: Text('Uses GroupCall type when 2+ members'),
-            ),
+            value: _audioOnly,
+            onChanged: (bool v) => setState(() => _audioOnly = v),
+          ),
           const SizedBox(height: 24),
           FilledButton(
             onPressed: _busy ? null : _create,

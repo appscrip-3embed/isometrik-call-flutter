@@ -1,29 +1,26 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart';
 import 'package:mqtt_client/mqtt_client.dart';
 import 'package:mqtt_client/mqtt_server_client.dart';
 
 import '../configuration/isometrik_call_configuration.dart';
 import '../models/models.dart';
+import '../utils/isometrik_log.dart';
 
 /// Mirrors Swift `ISMMQTTManager` + `handleTheMeetingEvents` decoding.
 ///
-/// **Dependencies:** this file uses `mqtt_client` types from
-/// `package:mqtt_client/mqtt_client.dart` (e.g. [MqttQos], [MqttMessage]) and
-/// [MqttServerClient] from `package:mqtt_client/mqtt_server_client.dart`. The
-/// server library does not re-export those base types, so both imports are
-/// required. If analysis reports unknown MQTT types (e.g. `MqttReceivedMessage`),
-/// run `flutter pub get` from the **plugin root** (`flutter_isometrik_call/`);
-/// the root `pubspec.lock` is gitignored, so the resolver needs a local fetch.
+/// Subscribes to the user's `Message` and `Status` topics and emits every
+/// decoded payload on [meetingEvents]. Reconnects automatically and
+/// resubscribes after a reconnect.
 class IsometrikMqttService {
   IsometrikMqttService();
 
+  static const String _tag = 'Mqtt';
+
   MqttServerClient? _client;
-  // Omit generics so a stale analyzer (before `pub get`) does not fail on
-  // `MqttReceivedMessage` / `MqttMessage`; the stream still types the listener.
-  StreamSubscription? _updatesSub;
+  StreamSubscription<List<MqttReceivedMessage<MqttMessage>>>? _updatesSub;
   String _userClientId = '';
   IsometrikCallConfiguration? _config;
   final StreamController<IsometrikMeeting> _meetingController =
@@ -43,7 +40,6 @@ class IsometrikMqttService {
     await disconnect();
     _config = configuration;
     _userClientId = userClientId;
-    // final fullClientId = '$userClientId$deviceId';
     final fullClientId = '$userClientId{CALL}$deviceId';
     final username = '2${configuration.accountId}${configuration.projectId}';
     final password = '${configuration.licenseKey}${configuration.keysetId}';
@@ -54,46 +50,74 @@ class IsometrikMqttService {
       configuration.mqttPort,
     );
     client.logging(on: false);
+    client.secure = configuration.mqttUseTls;
     client.keepAlivePeriod = 60;
     client.autoReconnect = true;
+    client.resubscribeOnAutoReconnect = true;
+    client.onAutoReconnect = () => IsometrikLog.i(_tag, 'auto-reconnecting');
+    client.onAutoReconnected = () => IsometrikLog.i(_tag, 'auto-reconnected');
 
     _client = client;
 
-    final status = await client.connect(username, password);
+    final MqttClientConnectionStatus? status;
+    try {
+      status = await client.connect(username, password);
+    } catch (e) {
+      hasConnected = false;
+      _client = null;
+      IsometrikLog.w(_tag, 'connect failed', e);
+      rethrow;
+    }
     if (status?.state != MqttConnectionState.connected) {
       hasConnected = false;
+      _client = null;
       throw StateError('MQTT connect failed: ${status?.state}');
     }
+    if (!configuration.mqttUseTls) {
+      IsometrikLog.w(
+        _tag,
+        'connected without TLS — set mqttUseTls (and the TLS port) to encrypt '
+        'broker credentials and call signalling',
+      );
+    }
 
-    final messageTopic =
-        '/${configuration.accountId}/${configuration.projectId}/Message/$userClientId';
-    final statusTopic =
-        '/${configuration.accountId}/${configuration.projectId}/Status/$userClientId';
-    client.subscribe(messageTopic, MqttQos.atMostOnce);
-    client.subscribe(statusTopic, MqttQos.atMostOnce);
+    client.subscribe(_messageTopic(configuration), MqttQos.atMostOnce);
+    client.subscribe(_statusTopic(configuration), MqttQos.atMostOnce);
     hasConnected = true;
 
     _updatesSub = client.updates?.listen((events) {
-      if (events.isEmpty) {
-        return;
+      // One batch can carry several publishes; handle every one of them.
+      for (final rec in events) {
+        final message = rec.payload;
+        if (message is! MqttPublishMessage) continue;
+        // mqtt_client hands out a typed_data.Uint8Buffer, not a Uint8List.
+        handlePayload(Uint8List.fromList(message.payload.message));
       }
-      final rec = events.first;
-      final pub = rec.payload as MqttPublishMessage;
-      // mqtt_client uses typed_data.Uint8Buffer for publish payloads, not Uint8List.
-      // Reuse: any code reading MqttPublishMessage should use Uint8List.fromList(message).
-      final Uint8List payload = Uint8List.fromList(pub.payload.message);
-      _handlePayload(payload);
     });
   }
 
-  void _handlePayload(Uint8List payload) {
+  String _messageTopic(IsometrikCallConfiguration cfg) =>
+      '/${cfg.accountId}/${cfg.projectId}/Message/$_userClientId';
+
+  String _statusTopic(IsometrikCallConfiguration cfg) =>
+      '/${cfg.accountId}/${cfg.projectId}/Status/$_userClientId';
+
+  /// Decodes one MQTT payload and emits it on [meetingEvents].
+  /// Malformed payloads are logged and dropped.
+  @visibleForTesting
+  void handlePayload(Uint8List payload) {
     try {
-      final text = utf8.decode(payload);
-      final map = jsonDecode(text) as Map<String, dynamic>;
-      final meeting = IsometrikMeeting.fromJson(map);
-      _meetingController.add(meeting);
-    } catch (_) {
-      // Same as Swift: ignore malformed payloads
+      final decoded = jsonDecode(utf8.decode(payload));
+      if (decoded is! Map) {
+        IsometrikLog.w(_tag, 'ignored non-object payload');
+        return;
+      }
+      final meeting = IsometrikMeeting.fromJson(
+        Map<String, dynamic>.from(decoded),
+      );
+      if (!_meetingController.isClosed) _meetingController.add(meeting);
+    } catch (e) {
+      IsometrikLog.w(_tag, 'ignored malformed payload', e);
     }
   }
 
@@ -104,13 +128,9 @@ class IsometrikMqttService {
     if (c == null || cfg == null || _userClientId.isEmpty) {
       return;
     }
-    final messageTopic =
-        '/${cfg.accountId}/${cfg.projectId}/Message/$_userClientId';
-    final statusTopic =
-        '/${cfg.accountId}/${cfg.projectId}/Status/$_userClientId';
     try {
-      c.unsubscribe(messageTopic);
-      c.unsubscribe(statusTopic);
+      c.unsubscribe(_messageTopic(cfg));
+      c.unsubscribe(_statusTopic(cfg));
     } catch (_) {}
   }
 

@@ -12,9 +12,13 @@ Future<bool> _showAddPeopleSheet({
     isScrollControlled: true,
     backgroundColor: Colors.transparent,
     barrierColor: Colors.black38,
-    builder: (BuildContext sheetContext) => FractionallySizedBox(
-      heightFactor: 0.92,
-      child: _AddPeopleSheet(ctrl: ctrl, cfg: cfg),
+    builder: (BuildContext sheetContext) => IsometrikCallThemeScope.wrap(
+      theme: cfg.resolvedTheme,
+      strings: cfg.resolvedStrings,
+      child: FractionallySizedBox(
+        heightFactor: 0.92,
+        child: _AddPeopleSheet(ctrl: ctrl, cfg: cfg),
+      ),
     ),
   );
   return added ?? false;
@@ -49,6 +53,7 @@ class _AddPeopleSheetState extends State<_AddPeopleSheet> {
   int _queryGeneration = 0;
 
   IsometrikCallController get _ctrl => widget.ctrl;
+  IsometrikCallStrings get _str => widget.cfg.resolvedStrings;
 
   @override
   void initState() {
@@ -124,7 +129,8 @@ class _AddPeopleSheetState extends State<_AddPeopleSheet> {
           _hasMore = data.length >= _pageSize;
         case IsometrikFailure(:final error):
           _hasMore = false;
-          _error = error.toString();
+          IsometrikLog.w('AddPeople', 'load failed', error);
+          _error = _str.loadPeopleFailed;
       }
     });
   }
@@ -151,7 +157,8 @@ class _AddPeopleSheetState extends State<_AddPeopleSheet> {
       case IsometrikFailure(:final error):
         setState(() {
           _adding = false;
-          _error = "Couldn't add people. ${error.toString()}";
+          IsometrikLog.w('AddPeople', 'add failed', error);
+          _error = _str.addPeopleFailed;
         });
     }
   }
@@ -165,9 +172,9 @@ class _AddPeopleSheetState extends State<_AddPeopleSheet> {
   Widget build(BuildContext context) {
     final bottomInset = MediaQuery.paddingOf(context).bottom;
     return DecoratedBox(
-      decoration: const BoxDecoration(
-        color: _kSheetBg,
-        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      decoration: BoxDecoration(
+        color: context._callTheme.sheetColor,
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
       ),
       child: Column(
         children: <Widget>[
@@ -182,7 +189,10 @@ class _AddPeopleSheetState extends State<_AddPeopleSheet> {
                 _error!,
                 maxLines: 3,
                 overflow: TextOverflow.ellipsis,
-                style: const TextStyle(color: Color(0xFFFF6B6B), fontSize: 13),
+                style: TextStyle(
+                  color: context._callTheme.dangerColor,
+                  fontSize: 13,
+                ),
               ),
             ),
           Expanded(child: _buildList(bottomInset)),
@@ -199,25 +209,28 @@ class _AddPeopleSheetState extends State<_AddPeopleSheet> {
         children: <Widget>[
           TextButton(
             onPressed: _adding ? null : () => Navigator.of(context).pop(false),
-            style: TextButton.styleFrom(foregroundColor: Colors.white),
-            child: const Text('Cancel', style: TextStyle(fontSize: 16)),
+            style: TextButton.styleFrom(
+              foregroundColor: context._callTheme.onSurfaceColor,
+            ),
+            child: Text(_str.cancel, style: const TextStyle(fontSize: 16)),
           ),
           Expanded(
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: <Widget>[
-                const Text(
-                  'Add people',
-                  style: TextStyle(
-                    color: Colors.white,
+                Text(
+                  _str.addPeople,
+                  style: context._callTheme.resolvedTitleStyle.copyWith(
                     fontSize: 17,
-                    fontWeight: FontWeight.w600,
                   ),
                 ),
                 if (_selected.isNotEmpty)
                   Text(
-                    '${_selected.length} selected',
-                    style: const TextStyle(color: _kSheetMuted, fontSize: 12),
+                    _str.selectedCount(_selected.length),
+                    style: TextStyle(
+                      color: context._callTheme.mutedTextColor,
+                      fontSize: 12,
+                    ),
                   ),
               ],
             ),
@@ -225,24 +238,24 @@ class _AddPeopleSheetState extends State<_AddPeopleSheet> {
           SizedBox(
             width: 72,
             child: _adding
-                ? const Center(
+                ? Center(
                     child: SizedBox.square(
                       dimension: 20,
                       child: CircularProgressIndicator(
                         strokeWidth: 2,
-                        color: _kSheetAccent,
+                        color: context._callTheme.accentColor,
                       ),
                     ),
                   )
                 : TextButton(
                     onPressed: canAdd ? _add : null,
                     style: TextButton.styleFrom(
-                      foregroundColor: _kSheetAccent,
+                      foregroundColor: context._callTheme.accentColor,
                       disabledForegroundColor: Colors.white30,
                     ),
-                    child: const Text(
-                      'Add',
-                      style: TextStyle(
+                    child: Text(
+                      _str.add,
+                      style: const TextStyle(
                         fontSize: 16,
                         fontWeight: FontWeight.w600,
                       ),
@@ -262,13 +275,16 @@ class _AddPeopleSheetState extends State<_AddPeopleSheet> {
         onChanged: _onSearchChanged,
         textInputAction: TextInputAction.search,
         style: const TextStyle(color: Colors.white, fontSize: 16),
-        cursorColor: _kSheetAccent,
+        cursorColor: context._callTheme.accentColor,
         decoration: InputDecoration(
-          hintText: 'Search name or number',
-          hintStyle: const TextStyle(color: _kSheetMuted),
-          prefixIcon: const Icon(Icons.search_rounded, color: _kSheetMuted),
+          hintText: _str.searchPeopleHint,
+          hintStyle: TextStyle(color: context._callTheme.mutedTextColor),
+          prefixIcon: Icon(
+            Icons.search_rounded,
+            color: context._callTheme.mutedTextColor,
+          ),
           filled: true,
-          fillColor: _kSheetRowBg,
+          fillColor: context._callTheme.sheetRowColor,
           isDense: true,
           contentPadding: const EdgeInsets.symmetric(vertical: 12),
           border: OutlineInputBorder(
@@ -315,7 +331,10 @@ class _AddPeopleSheetState extends State<_AddPeopleSheet> {
                           decoration: BoxDecoration(
                             color: const Color(0xFF3A3F41),
                             shape: BoxShape.circle,
-                            border: Border.all(color: _kSheetBg, width: 2),
+                            border: Border.all(
+                              color: context._callTheme.sheetColor,
+                              width: 2,
+                            ),
                           ),
                           padding: const EdgeInsets.all(2),
                           child: const Icon(
@@ -332,7 +351,10 @@ class _AddPeopleSheetState extends State<_AddPeopleSheet> {
                     _nameOf(p),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(color: _kSheetMuted, fontSize: 12),
+                    style: TextStyle(
+                      color: context._callTheme.mutedTextColor,
+                      fontSize: 12,
+                    ),
                   ),
                 ],
               ),
@@ -347,11 +369,11 @@ class _AddPeopleSheetState extends State<_AddPeopleSheet> {
     if (_people.isEmpty) {
       return Center(
         child: _loading
-            ? const SizedBox.square(
+            ? SizedBox.square(
                 dimension: 24,
                 child: CircularProgressIndicator(
                   strokeWidth: 2,
-                  color: _kSheetMuted,
+                  color: context._callTheme.mutedTextColor,
                 ),
               )
             : Column(
@@ -359,17 +381,20 @@ class _AddPeopleSheetState extends State<_AddPeopleSheet> {
                 children: <Widget>[
                   Text(
                     _search.text.trim().isEmpty
-                        ? 'No one else to add'
-                        : 'No results for "${_search.text.trim()}"',
-                    style: const TextStyle(color: _kSheetMuted, fontSize: 15),
+                        ? _str.noOneToAdd
+                        : _str.noSearchResults(_search.text.trim()),
+                    style: TextStyle(
+                      color: context._callTheme.mutedTextColor,
+                      fontSize: 15,
+                    ),
                   ),
                   if (_error != null)
                     TextButton(
                       onPressed: () => unawaited(_load(reset: true)),
                       style: TextButton.styleFrom(
-                        foregroundColor: _kSheetAccent,
+                        foregroundColor: context._callTheme.accentColor,
                       ),
-                      child: const Text('Retry'),
+                      child: Text(_str.retry),
                     ),
                 ],
               ),
@@ -381,14 +406,14 @@ class _AddPeopleSheetState extends State<_AddPeopleSheet> {
       itemCount: _people.length + (_loading ? 1 : 0),
       itemBuilder: (BuildContext context, int i) {
         if (i >= _people.length) {
-          return const Padding(
+          return Padding(
             padding: EdgeInsets.all(16),
             child: Center(
               child: SizedBox.square(
                 dimension: 20,
                 child: CircularProgressIndicator(
                   strokeWidth: 2,
-                  color: _kSheetMuted,
+                  color: context._callTheme.mutedTextColor,
                 ),
               ),
             ),
@@ -424,9 +449,11 @@ class _SelectCircle extends StatelessWidget {
       height: 24,
       decoration: BoxDecoration(
         shape: BoxShape.circle,
-        color: selected ? _kSheetAccent : Colors.transparent,
+        color: selected ? context._callTheme.accentColor : Colors.transparent,
         border: Border.all(
-          color: selected ? _kSheetAccent : _kSheetMuted,
+          color: selected
+              ? context._callTheme.accentColor
+              : context._callTheme.mutedTextColor,
           width: 2,
         ),
       ),

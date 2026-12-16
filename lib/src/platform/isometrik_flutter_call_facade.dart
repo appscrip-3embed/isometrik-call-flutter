@@ -3,6 +3,41 @@ import 'package:flutter/services.dart';
 import '../../isometrik_flutter_call_platform_interface.dart';
 import '../configuration/isometrik_call_configuration.dart';
 import '../models/audio_route.dart';
+import '../utils/isometrik_log.dart';
+
+/// Why the native (CallKit / notification) call ended. iOS maps it to a
+/// `CXCallEndedReason`, which decides how the call appears in Recents.
+enum IsometrikNativeEndReason {
+  /// The user hung up on this device.
+  local,
+
+  /// The other side hung up / cancelled (incoming before answer → "missed").
+  remoteEnded,
+
+  /// Nobody answered before the no-answer timeout.
+  unanswered,
+
+  /// This user answered on another device.
+  answeredElsewhere,
+
+  /// This user declined on another device.
+  declinedElsewhere,
+
+  /// Setup or network failure.
+  failed,
+}
+
+/// Call progress tones played natively.
+enum IsometrikCallTone {
+  /// "Ring… ring…" the caller hears while the callee's phone rings. Loops.
+  ringback,
+
+  /// Callee declined. Plays ~3 s.
+  busy,
+
+  /// Short tone when the other side hangs up.
+  ended,
+}
 
 /// Small UI helper for outgoing target (not the same as API `IsometrikDirectoryUser`).
 class IsometrikCallDisplayUser {
@@ -39,6 +74,15 @@ class IsometrikNativeCallEvent {
 }
 
 /// Native-only bridge: CallKit / PushKit / audio route (mirrors `ISMCallManager` surface).
+///
+/// Events on [events] (`type` → `payload`):
+/// * `incomingVoipPush`, `incomingCallReported`, `callAnswered`, `callEnded`
+///   (`callId`, optional `reason`), `providerReset`
+/// * `outgoingCallStarted`, `outgoingCallConnected`, `scheduledHangupFired`
+/// * `muteUpdated`, `speakerUpdated`, `audioRoutesChanged`
+/// * `voipTokenUpdated`, `voipTokenInvalidated`
+/// * `ongoingCallHangUp` (Android notification "Hang up")
+/// * iOS: `callAudioSessionActivated`, `iosAppBecameActive`
 class IsometrikFlutterCall {
   IsometrikFlutterCall();
 
@@ -96,8 +140,69 @@ class IsometrikFlutterCall {
     );
   }
 
-  Future<void> endCurrentCall({String? callId}) {
-    return IsometrikFlutterCallPlatform.instance.endCurrentCall(callId: callId);
+  Future<void> endCurrentCall({
+    String? callId,
+    IsometrikNativeEndReason reason = IsometrikNativeEndReason.local,
+  }) {
+    return IsometrikFlutterCallPlatform.instance.endCurrentCall(
+      callId: callId,
+      reason: reason.name,
+    );
+  }
+
+  /// Plays [tone]. Never throws: a missing tone must not break the call.
+  Future<void> startCallTone(IsometrikCallTone tone, {bool speaker = false}) =>
+      _bestEffort(
+        'startCallTone(${tone.name})',
+        () => IsometrikFlutterCallPlatform.instance.startCallTone(
+          tone: tone.name,
+          speaker: speaker,
+        ),
+      );
+
+  /// Stops [startCallTone]. See the platform interface for [restoreAudioMode].
+  Future<void> stopCallTone({bool restoreAudioMode = false}) => _bestEffort(
+    'stopCallTone',
+    () => IsometrikFlutterCallPlatform.instance.stopCallTone(
+      restoreAudioMode: restoreAudioMode,
+    ),
+  );
+
+  /// Android "Ongoing call" foreground service (keeps the mic alive in the
+  /// background). No-op elsewhere. Never throws.
+  Future<void> startOngoingCallService({
+    required String title,
+    required bool hasVideo,
+    DateTime? connectedAt,
+    String? callId,
+  }) => _bestEffort(
+    'startOngoingCallService',
+    () => IsometrikFlutterCallPlatform.instance.startOngoingCallService(
+      title: title,
+      hasVideo: hasVideo,
+      connectedAtMillis: connectedAt?.millisecondsSinceEpoch,
+      callId: callId,
+    ),
+  );
+
+  Future<void> stopOngoingCallService() => _bestEffort(
+    'stopOngoingCallService',
+    IsometrikFlutterCallPlatform.instance.stopOngoingCallService,
+  );
+
+  static Future<void> _bestEffort(
+    String label,
+    Future<void> Function() call,
+  ) async {
+    try {
+      await call();
+    } on MissingPluginException {
+      return;
+    } on UnimplementedError {
+      return;
+    } on PlatformException catch (e) {
+      IsometrikLog.w('NativeBridge', '$label failed', e);
+    }
   }
 
   Future<void> setMute(bool isMuted) {
@@ -163,6 +268,33 @@ class IsometrikFlutterCall {
   Future<void> stopIncomingRinger() async {
     try {
       await IsometrikFlutterCallPlatform.instance.stopIncomingRinger();
+    } on MissingPluginException {
+      return;
+    } on PlatformException {
+      return;
+    }
+  }
+
+  /// Android: answer the ringing call from the app's incoming screen. `false`
+  /// when native did not take it (unsupported); never throws.
+  Future<bool> answerIncomingCall({required String callId}) async {
+    try {
+      return await IsometrikFlutterCallPlatform.instance.answerIncomingCall(
+        callId: callId,
+      );
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  /// Android: see [IsometrikFlutterCallPlatform.setInAppIncomingUi].
+  Future<void> setInAppIncomingUi({required bool enabled}) async {
+    try {
+      await IsometrikFlutterCallPlatform.instance.setInAppIncomingUi(
+        enabled: enabled,
+      );
     } on MissingPluginException {
       return;
     } on PlatformException {
