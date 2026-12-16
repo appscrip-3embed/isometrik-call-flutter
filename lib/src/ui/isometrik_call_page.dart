@@ -42,6 +42,8 @@ class IsometrikCallPageConfig {
     this.encryptionLabelText = 'End-to-end encrypted',
     this.showVideoUpgradeButton = true,
     this.showScreenShareButton = true,
+    this.allowScreenShareZoom = true,
+    this.screenShareMaxZoom = 4.0,
     this.localDisplayName,
     this.localAvatarUrl,
     this.cameraOffBackgroundColor,
@@ -90,6 +92,14 @@ class IsometrikCallPageConfig {
   /// iOS also needs a Broadcast Upload Extension in the host app — see
   /// INTEGRATION.md "Screen sharing".
   final bool showScreenShareButton;
+
+  /// Let viewers pinch, drag and double-tap to zoom into a remote participant's
+  /// shared screen.
+  final bool allowScreenShareZoom;
+
+  /// Largest zoom on a shared screen (1 = fit to view). Values below 1 are
+  /// treated as 1.
+  final double screenShareMaxZoom;
 
   /// This user's name / photo for their own tile while their camera is off.
   /// Defaults to "You" with an initial.
@@ -305,8 +315,19 @@ class IsometrikCallPage extends StatefulWidget {
 }
 
 class _IsometrikCallPageState extends State<IsometrikCallPage>
-    with WidgetsBindingObserver {
+    with WidgetsBindingObserver, SingleTickerProviderStateMixin {
   bool _endedPopScheduled = false;
+
+  // Zoom on a remote screen share.
+  final TransformationController _shareZoom = TransformationController();
+  late final AnimationController _shareZoomAnim;
+  Animation<Matrix4>? _shareZoomTween;
+  Offset? _shareDoubleTapPos;
+  String? _shareZoomTrackSid;
+
+  /// Zoom level shown in the chip, rounded to 0.1 (1.0 = not zoomed). Only
+  /// this is in page state, so pinching does not rebuild the page every frame.
+  double _shareZoomLevel = 1;
   bool _allowNextPop = false;
   bool _showLocalInFullscreen = false;
   Offset? _pipOffset;
@@ -404,6 +425,11 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
     WidgetsBinding.instance.addObserver(this);
     _IsometrikCallViewRegistry.markVisible(_ctrl.meetingId);
     _ctrl.stateChanges.addListener(_onControllerChanged);
+    _shareZoom.addListener(_onShareZoomChanged);
+    _shareZoomAnim = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 220),
+    )..addListener(_onShareZoomTick);
     _noticeSub = _ctrl.notices.listen(_onNotice);
     unawaited(_requestPermissionsOnPageOpen().then((_) => initLocalCamera()));
     // CallKit end while app was backgrounded can open this route already in `ended` state.
@@ -430,6 +456,8 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
     unawaited(_noticeSub?.cancel());
     _noticeTimer?.cancel();
     _disposeLocalPreviewTrack();
+    _shareZoomAnim.dispose();
+    _shareZoom.dispose();
     super.dispose();
   }
 
@@ -495,6 +523,9 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
         (_ctrl.liveKit.currentRoom != null || !_ctrl.isLocalVideoEnabled)) {
       _disposeLocalPreviewTrack();
     }
+
+    final shareSid = _ctrl.remoteScreenShare?.track.sid;
+    if (shareSid != null) _syncShareZoomTrack(shareSid);
 
     setState(() {});
 
@@ -1635,6 +1666,90 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
     }, label: 'toggle_screen_share');
   }
 
+  double get _shareMaxZoom => math.max(1, _cfg.screenShareMaxZoom);
+
+  void _onShareZoomChanged() {
+    final scale = _shareZoom.value.getMaxScaleOnAxis();
+    final level = (scale * 10).round() / 10;
+    if (level == _shareZoomLevel || !mounted) return;
+    setState(() => _shareZoomLevel = level);
+  }
+
+  void _onShareZoomTick() {
+    final tween = _shareZoomTween;
+    if (tween != null) _shareZoom.value = tween.value;
+  }
+
+  void _animateShareZoomTo(Matrix4 target) {
+    _shareZoomTween = Matrix4Tween(
+      begin: _shareZoom.value.clone(),
+      end: target,
+    ).animate(CurvedAnimation(parent: _shareZoomAnim, curve: Curves.easeOut));
+    _shareZoomAnim.forward(from: 0);
+  }
+
+  void _resetShareZoom() => _animateShareZoomTo(Matrix4.identity());
+
+  /// Double-tap: zoom in around the tapped point, or back out to fit.
+  void _toggleShareZoom() {
+    if (_shareZoom.value.getMaxScaleOnAxis() > 1.01) {
+      _resetShareZoom();
+      return;
+    }
+    final scale = math.min(2.5, _shareMaxZoom);
+    if (scale <= 1) return;
+    final p = _shareDoubleTapPos ?? Offset.zero;
+    _animateShareZoomTo(
+      Matrix4.identity()
+        ..translateByDouble(-p.dx * (scale - 1), -p.dy * (scale - 1), 0, 1)
+        ..scaleByDouble(scale, scale, 1, 1),
+    );
+  }
+
+  /// A new shared screen always starts fitted to the view.
+  void _syncShareZoomTrack(String sid) {
+    if (_shareZoomTrackSid == sid) return;
+    final first = _shareZoomTrackSid == null;
+    _shareZoomTrackSid = sid;
+    if (first) return;
+    _shareZoomAnim.stop();
+    _shareZoomTween = null;
+    _shareZoomLevel = 1; // before the value, so its listener has nothing to do
+    _shareZoom.value = Matrix4.identity();
+  }
+
+  Widget _buildShareZoomChip() {
+    return Material(
+      color: _theme.scrimColor,
+      shape: const StadiumBorder(),
+      child: InkWell(
+        customBorder: const StadiumBorder(),
+        onTap: _resetShareZoom,
+        child: Tooltip(
+          message: _str.resetZoom,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(12, 6, 10, 6),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Text(
+                  '${_shareZoomLevel.toStringAsFixed(1)}x',
+                  style: _theme.resolvedBodyStyle.copyWith(fontSize: 13),
+                ),
+                const SizedBox(width: 6),
+                Icon(
+                  Icons.zoom_out_map_rounded,
+                  color: _theme.onSurfaceColor,
+                  size: 16,
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   String _presenterName(RemoteParticipant participant) {
     final remotes = _ctrl.liveKit.currentRoom?.remoteParticipants.length ?? 0;
     // 1:1 — the host app already gave us a friendly peer name.
@@ -1654,6 +1769,31 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
         ? _firstVideoTrack(room?.localParticipant)
         : null;
     final topInset = MediaQuery.paddingOf(context).top;
+    final zoomable = _cfg.allowScreenShareZoom && _shareMaxZoom > 1;
+    Widget screen = VideoTrackRenderer(
+      share.track,
+      key: ValueKey<String>('screen_${share.track.sid}'),
+      fit: VideoViewFit.contain,
+    );
+    if (zoomable) {
+      screen = GestureDetector(
+        onDoubleTapDown: (TapDownDetails d) =>
+            _shareDoubleTapPos = d.localPosition,
+        onDoubleTap: _toggleShareZoom,
+        child: InteractiveViewer(
+          key: const ValueKey<String>('screen_share_zoom'),
+          transformationController: _shareZoom,
+          minScale: 1,
+          maxScale: _shareMaxZoom,
+          clipBehavior: Clip.hardEdge,
+          onInteractionStart: (_) {
+            _shareZoomAnim.stop();
+            _shareZoomTween = null;
+          },
+          child: screen,
+        ),
+      );
+    }
     return Stack(
       key: key,
       fit: StackFit.expand,
@@ -1664,11 +1804,7 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
             top: topInset + 96,
             bottom: bottomInset + 104,
           ),
-          child: VideoTrackRenderer(
-            share.track,
-            key: ValueKey<String>('screen_${share.track.sid}'),
-            fit: VideoViewFit.contain,
-          ),
+          child: screen,
         ),
         Positioned(
           top: topInset + 100,
@@ -1703,6 +1839,13 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
             ),
           ),
         ),
+        if (zoomable && _shareZoomLevel > 1)
+          Positioned(
+            top: topInset + 136,
+            left: 0,
+            right: 0,
+            child: Center(child: _buildShareZoomChip()),
+          ),
         if (localCamera != null)
           Positioned(
             right: 16,

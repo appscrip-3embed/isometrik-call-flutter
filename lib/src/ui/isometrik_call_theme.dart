@@ -283,6 +283,7 @@ class IsometrikCallStrings {
     this.youAreSharing = "You're sharing your screen",
     this.stop = 'Stop',
     this.screenShareStartFailed = 'Could not start screen sharing.',
+    this.resetZoom = 'Reset zoom',
     this.permissionsMissing =
         'Microphone or camera access is needed for this call.',
     this.retry = 'Retry',
@@ -353,6 +354,9 @@ class IsometrikCallStrings {
   final String youAreSharing;
   final String stop;
   final String screenShareStartFailed;
+
+  /// Tooltip on the zoom chip shown while a shared screen is zoomed in.
+  final String resetZoom;
 
   /// Shown when the controller has no more specific message.
   final String permissionsMissing;
