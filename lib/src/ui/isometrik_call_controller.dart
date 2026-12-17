@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -364,7 +365,41 @@ class IsometrikCallController extends ChangeNotifier {
 
   bool _speaker = false;
   bool get isSpeaker => _speaker;
-  bool _speakerToggleInProgress = false;
+
+  /// The mic sends audio: not muted by the user and the call not on hold.
+  bool get _micShouldBeOn => !_muted && !_onHold;
+
+  // ---------------------------------------------------------------------------
+  // Hold
+  // ---------------------------------------------------------------------------
+
+  /// LiveKit data topic that tells the others `{"onHold": true|false}`.
+  static const String holdDataTopic = 'isometrik.hold';
+
+  bool _onHold = false;
+
+  /// This user put the call on hold: their mic, camera and screen share are
+  /// paused and they hear / see nobody. See [setHold].
+  bool get isOnHold => _onHold;
+
+  bool _holdBusy = false;
+
+  /// True while a hold / resume is being applied.
+  bool get isHoldBusy => _holdBusy;
+
+  /// Identities of remote participants who put the call on hold.
+  final Set<String> _remoteHeld = <String>{};
+
+  /// Whether [identity] (a remote participant) has put the call on hold.
+  bool isParticipantOnHold(String identity) => _remoteHeld.contains(identity);
+
+  /// A remote participant in the room has put the call on hold (1:1: the
+  /// other person put you on hold).
+  /// Participants who leave are dropped from the set.
+  bool get isRemoteOnHold => _remoteHeld.isNotEmpty;
+
+  /// Hold is possible once media is connected.
+  bool get canHold => _status == IsometrikCallStatus.connected && _mediaUp;
 
   // ---------------------------------------------------------------------------
   // Video controls
@@ -393,6 +428,9 @@ class IsometrikCallController extends ChangeNotifier {
     bool hasTrack(Participant? participant) {
       if (participant == null) return false;
       for (final publication in participant.videoTrackPublications) {
+        // A screen share is not a camera: sharing from an audio call keeps
+        // the audio layout (remote shares have their own layout).
+        if (publication.isScreenShare) continue;
         if (publication.track != null && !publication.muted) return true;
       }
       return false;
@@ -617,9 +655,29 @@ class IsometrikCallController extends ChangeNotifier {
   /// Route the user picked from the menu; re-applied when LiveKit resets the
   /// speaker. Cleared by [toggleSpeaker] or when the device goes away.
   IsometrikAudioRoute? _userAudioRoute;
-  bool _audioRouteSelectInProgress = false;
   StreamSubscription<List<MediaDevice>>? _hardwareDeviceSub;
   Timer? _audioRoutesRefreshTimer;
+
+  /// Runs for [audioRouteSettleTime] after the user (or a newly connected
+  /// headset) changes the output. Route reports from the OS during that time
+  /// describe the switch half-done, so they must not flip [isSpeaker] back.
+  Timer? _routeSettleTimer;
+  bool get _routeSettling => _routeSettleTimer?.isActive ?? false;
+
+  /// How long native route reports are ignored after a route change.
+  @visibleForTesting
+  static Duration audioRouteSettleTime = const Duration(milliseconds: 1500);
+
+  /// Sets LiveKit's speaker preference. Replaced in tests.
+  @visibleForTesting
+  static Future<void> Function(bool preferred, bool force)
+  debugSetSpeakerOutputPreferred = _setLiveKitSpeakerOutput;
+
+  /// Treats media as up without a LiveKit room (tests).
+  @visibleForTesting
+  bool debugMediaUp = false;
+
+  bool get _mediaUp => debugMediaUp || _liveKit.currentRoom != null;
 
   // ---------------------------------------------------------------------------
   // Participants (meeting members API)
@@ -712,6 +770,9 @@ class IsometrikCallController extends ChangeNotifier {
         (_) => _scheduleAudioRoutesRefresh(),
       );
     }
+    // LiveKit defaults to the loudspeaker; tell it the call's choice before
+    // connect so an audio call never starts on the speaker.
+    unawaited(_setLiveKitSpeaker(_speaker));
     unawaited(refreshAudioRoutes());
 
     // Optional SDK-level preflight so iOS system permission prompts can be
@@ -940,7 +1001,7 @@ class IsometrikCallController extends ChangeNotifier {
       if (local != null) {
         unawaited(() async {
           try {
-            await local.setMicrophoneEnabled(!_muted);
+            await local.setMicrophoneEnabled(_micShouldBeOn);
           } catch (err) {
             IsometrikLog.w(_tag, 'native mute sync error: $err');
           }
@@ -955,7 +1016,6 @@ class IsometrikCallController extends ChangeNotifier {
           eventCallId != meetingId) {
         return;
       }
-      if (_audioRouteSelectInProgress) return;
       _setAudioRoutes(IsometrikAudioRoute.listFrom(e.payload['routes']));
       return;
     }
@@ -969,19 +1029,23 @@ class IsometrikCallController extends ChangeNotifier {
           eventCallId != meetingId) {
         return;
       }
-      if (_speakerToggleInProgress || _audioRouteSelectInProgress) return;
+      // Mid-switch reports (ours or LiveKit's reconfiguring) are not the
+      // user's choice; the settle timer re-reads the final route.
+      // Before media is up the OS reports its default route, not the call's.
+      if (_routeSettling || !_mediaUp) return;
       if (_speaker == raw) return;
+      // Changed outside the app (Control Center, headset button): follow it,
+      // and tell LiveKit so it stops forcing the old route.
       _speaker = raw;
+      _userAudioRoute = null;
       notifyListeners();
-      if (_liveKit.currentRoom != null) {
-        unawaited(() async {
-          try {
-            await _setLiveKitSpeaker(_speaker);
-          } catch (err) {
-            IsometrikLog.w(_tag, 'speakerUpdated → LiveKit error: $err');
-          }
-        }());
-      }
+      unawaited(() async {
+        try {
+          await _setLiveKitSpeaker(_speaker);
+        } catch (err) {
+          IsometrikLog.w(_tag, 'speakerUpdated → LiveKit error: $err');
+        }
+      }());
     }
   }
 
@@ -1269,7 +1333,7 @@ class IsometrikCallController extends ChangeNotifier {
       final room = _liveKit.currentRoom;
       if (room != null) {
         await _setLiveKitSpeaker(_speaker);
-        if (!_muted) {
+        if (_micShouldBeOn) {
           await room.localParticipant?.setMicrophoneEnabled(true);
         }
       }
@@ -1325,7 +1389,7 @@ class IsometrikCallController extends ChangeNotifier {
       if (room != null) {
         try {
           await _setLiveKitSpeaker(_speaker);
-          if (!_muted) {
+          if (_micShouldBeOn) {
             await room.localParticipant?.setMicrophoneEnabled(true);
           }
         } catch (e) {
@@ -1469,7 +1533,7 @@ class IsometrikCallController extends ChangeNotifier {
       final local = _liveKit.currentRoom?.localParticipant;
       if (local != null) {
         try {
-          await local.setMicrophoneEnabled(!_muted);
+          await local.setMicrophoneEnabled(_micShouldBeOn);
         } catch (e) {
           IsometrikLog.w(_tag, 'toggleMute error: $e');
         }
@@ -1494,35 +1558,42 @@ class IsometrikCallController extends ChangeNotifier {
       }
       _userAudioRoute = null;
     }
-    // iOS AVAudioSession override first so LiveKit/WebRTC does not fight a `.defaultToSpeaker` session.
-    if (defaultTargetPlatform == TargetPlatform.iOS) {
+    // Native first. iOS: AVAudioSession port override. Android: drops a
+    // route pinned from the menu so LiveKit's speaker preference applies.
+    if (defaultTargetPlatform == TargetPlatform.iOS ||
+        defaultTargetPlatform == TargetPlatform.android) {
       try {
         await sdk.native.setSpeaker(_speaker);
       } catch (_) {}
     }
-    if (_liveKit.currentRoom != null) {
-      try {
-        await _setLiveKitSpeaker(_speaker);
-      } catch (e) {
-        IsometrikLog.w(_tag, 'applySpeakerRoute error: $e');
-      }
+    // LiveKit caches the preference when no room is up yet.
+    try {
+      await _setLiveKitSpeaker(_speaker);
+    } catch (e) {
+      IsometrikLog.w(_tag, 'applySpeakerRoute error: $e');
     }
   }
 
   /// Toggle speaker / earpiece.
   Future<void> toggleSpeaker() async {
-    if (_speakerToggleInProgress) return;
-    _speakerToggleInProgress = true;
     _userAudioRoute = null;
     _speaker = !_speaker;
+    _startRouteSettle();
+    _audioRoutes = _withSelection(_audioRoutes, _intendedRouteId(_audioRoutes));
     notifyListeners();
-    try {
-      await _applySpeakerRoute();
-    } finally {
-      _speakerToggleInProgress = false;
-      notifyListeners();
-      _scheduleAudioRoutesRefresh();
-    }
+    await _applySpeakerRoute();
+    _safeNotify();
+  }
+
+  /// Ignores native route reports for [audioRouteSettleTime], then re-reads
+  /// the route the OS settled on.
+  void _startRouteSettle() {
+    _routeSettleTimer?.cancel();
+    _audioRoutesRefreshTimer?.cancel();
+    _routeSettleTimer = Timer(
+      audioRouteSettleTime,
+      () => unawaited(refreshAudioRoutes()),
+    );
   }
 
   /// Reloads [audioRoutes] from the platform.
@@ -1530,7 +1601,7 @@ class IsometrikCallController extends ChangeNotifier {
     if (_disposed) return;
     try {
       final routes = await sdk.native.getAudioRoutes();
-      if (_disposed || _audioRouteSelectInProgress) return;
+      if (_disposed) return;
       _setAudioRoutes(routes);
     } catch (e) {
       IsometrikLog.w(_tag, 'getAudioRoutes error: $e');
@@ -1546,79 +1617,106 @@ class IsometrikCallController extends ChangeNotifier {
   }
 
   void _setAudioRoutes(List<IsometrikAudioRoute> routes) {
+    if (_routeSettling) {
+      // Mid-switch: keep the tick where the user put it.
+      routes = _withSelection(routes, _intendedRouteId(routes));
+    }
     if (listEquals(routes, _audioRoutes)) return;
+    final previousIds = <String>{for (final r in _audioRoutes) r.id};
+    final hadRoutes = _audioRoutes.isNotEmpty;
     _audioRoutes = routes;
     final userRoute = _userAudioRoute;
     if (userRoute != null && !routes.any((r) => r.id == userRoute.id)) {
       _userAudioRoute = null;
     }
-    // Keep the speaker flag in step with what is really playing (e.g. AirPods
-    // connected mid-call take over from the loudspeaker). Only once media is
-    // up — before that the OS reports its default route, not the call's.
+    if (_routeSettling || !_mediaUp) {
+      // Before media is up the OS reports its default route, not the call's.
+      _safeNotify();
+      return;
+    }
+    // AirPods / a headset connected mid-call take over, as on a phone call —
+    // also from a forced loudspeaker or an earpiece picked from the menu.
+    IsometrikAudioRoute? added;
+    if (hadRoutes) {
+      for (final r in routes) {
+        if (r.isExternal && !previousIds.contains(r.id)) added = r;
+      }
+    }
+    if (added != null && (_speaker || _userAudioRoute != null)) {
+      unawaited(_switchAudioRoute(added));
+      return;
+    }
+    // Keep the speaker flag in step with what is really playing.
     final selected = selectedAudioRoute;
-    if (selected != null &&
-        !_speakerToggleInProgress &&
-        _liveKit.currentRoom != null) {
+    if (selected != null) {
       _speaker = selected.type == IsometrikAudioRouteType.speaker;
     }
     _safeNotify();
   }
 
-  /// Sends call audio to [route] (from [audioRoutes]).
-  Future<void> selectAudioRoute(IsometrikAudioRoute route) async {
-    if (_audioRouteSelectInProgress) return;
-    _audioRouteSelectInProgress = true;
-    _userAudioRoute = route;
-    _speaker = route.type == IsometrikAudioRouteType.speaker;
-    // Show the tick on the new route straight away.
-    _audioRoutes = <IsometrikAudioRoute>[
-      for (final r in _audioRoutes)
+  /// The route the user asked for, among [routes]: the menu pick, else the
+  /// speaker, else what the OS reports off the speaker (headset / earpiece).
+  String? _intendedRouteId(List<IsometrikAudioRoute> routes) {
+    final user = _userAudioRoute;
+    if (user != null) return user.id;
+    IsometrikAudioRoute? first(bool Function(IsometrikAudioRoute) test) {
+      for (final r in routes) {
+        if (test(r)) return r;
+      }
+      return null;
+    }
+
+    if (_speaker) {
+      return first((r) => r.type == IsometrikAudioRouteType.speaker)?.id;
+    }
+    return (first(
+              (r) => r.isSelected && r.type != IsometrikAudioRouteType.speaker,
+            ) ??
+            first((r) => r.isExternal) ??
+            first((r) => r.type == IsometrikAudioRouteType.receiver))
+        ?.id;
+  }
+
+  /// [routes] with only [selectedId] ticked; unchanged when it is null.
+  static List<IsometrikAudioRoute> _withSelection(
+    List<IsometrikAudioRoute> routes,
+    String? selectedId,
+  ) {
+    if (selectedId == null) return routes;
+    return <IsometrikAudioRoute>[
+      for (final r in routes)
         IsometrikAudioRoute(
           id: r.id,
           name: r.name,
           type: r.type,
-          isSelected: r.id == route.id,
+          isSelected: r.id == selectedId,
         ),
     ];
-    notifyListeners();
-    try {
-      await _applyAudioRoute(route);
-    } finally {
-      _audioRouteSelectInProgress = false;
-      _safeNotify();
-      _scheduleAudioRoutesRefresh();
-    }
   }
 
+  /// Sends call audio to [route] (from [audioRoutes]).
+  Future<void> selectAudioRoute(IsometrikAudioRoute route) =>
+      _switchAudioRoute(route);
+
+  Future<void> _switchAudioRoute(IsometrikAudioRoute route) async {
+    _userAudioRoute = route;
+    _speaker = route.type == IsometrikAudioRouteType.speaker;
+    _startRouteSettle();
+    // Show the tick on the new route straight away.
+    _audioRoutes = _withSelection(_audioRoutes, route.id);
+    _safeNotify();
+    await _applyAudioRoute(route);
+    _safeNotify();
+  }
+
+  /// LiveKit first (it owns the session and may re-pick a device), then the
+  /// native layer pins the exact device (earpiece while AirPods are
+  /// connected, one headset of two, …).
   Future<void> _applyAudioRoute(IsometrikAudioRoute route) async {
-    final toSpeaker = route.type == IsometrikAudioRouteType.speaker;
-    final room = _liveKit.currentRoom;
-    if (defaultTargetPlatform == TargetPlatform.android) {
-      // flutter_webrtc's AudioSwitch owns Android routing; ids match its kinds.
-      try {
-        final outputs = await Hardware.instance.audioOutputs();
-        MediaDevice? device;
-        for (final d in outputs) {
-          if (d.deviceId == route.id) device = d;
-        }
-        if (device != null) {
-          await Hardware.instance.selectAudioOutput(device);
-        } else if (room != null) {
-          await _setLiveKitSpeaker(toSpeaker);
-        }
-      } catch (e) {
-        IsometrikLog.w(_tag, 'selectAudioOutput error: $e');
-      }
-      return;
-    }
-    // iOS: let LiveKit set its speaker flag first, then pin the exact port
-    // natively so the preferred input (AirPods / earpiece) sticks.
-    if (room != null) {
-      try {
-        await _setLiveKitSpeaker(toSpeaker);
-      } catch (e) {
-        IsometrikLog.w(_tag, 'setSpeakerOn error: $e');
-      }
+    try {
+      await _setLiveKitSpeaker(route.type == IsometrikAudioRouteType.speaker);
+    } catch (e) {
+      IsometrikLog.w(_tag, 'setSpeakerOutputPreferred error: $e');
     }
     try {
       await sdk.native.setAudioRoute(route);
@@ -1720,7 +1818,7 @@ class IsometrikCallController extends ChangeNotifier {
 
   /// Enable/disable local camera stream without ending the call.
   Future<void> toggleLocalVideo() async {
-    if (!hasVideo || _status == IsometrikCallStatus.ended) return;
+    if (!hasVideo || _status == IsometrikCallStatus.ended || _onHold) return;
 
     final target = !_localVideoEnabled;
     if (target) {
@@ -1754,7 +1852,8 @@ class IsometrikCallController extends ChangeNotifier {
     if (!hasVideo ||
         !_localVideoEnabled ||
         _status == IsometrikCallStatus.ended ||
-        _cameraFlipInProgress) {
+        _cameraFlipInProgress ||
+        _onHold) {
       return;
     }
 
@@ -1810,7 +1909,7 @@ class IsometrikCallController extends ChangeNotifier {
   ///   first; tapping again while waiting withdraws the request;
   /// * [IsometrikVideoUpgradeMode.disabled] — does nothing.
   Future<void> toggleCamera() async {
-    if (_status == IsometrikCallStatus.ended) return;
+    if (_status == IsometrikCallStatus.ended || _onHold) return;
     if (hasVideo) return toggleLocalVideo();
     switch (videoUpgradeMode) {
       case IsometrikVideoUpgradeMode.disabled:
@@ -1847,6 +1946,7 @@ class IsometrikCallController extends ChangeNotifier {
     _autoSpeakerForVideoDone = true;
     if (_speaker || hasExternalAudioDevice || _userAudioRoute != null) return;
     _speaker = true;
+    _startRouteSettle();
     _safeNotify();
     await _applySpeakerRoute();
   }
@@ -1855,6 +1955,7 @@ class IsometrikCallController extends ChangeNotifier {
   /// [videoUpgradeRequestTimeout]; see [isVideoUpgradePending].
   Future<void> requestVideoUpgrade() async {
     if (_publishBusy || meetingId.isEmpty || _videoUpgradePending) return;
+    if (_onHold) return;
     if (_status == IsometrikCallStatus.ended) return;
     // Check the camera permission before asking the other side.
     final granted = await _ensureRequiredPermissionsForVideoUpgrade(
@@ -1953,7 +2054,10 @@ class IsometrikCallController extends ChangeNotifier {
     if (local == null) return;
     try {
       await local.setCameraEnabled(
-        hasVideo && _localVideoEnabled && !_cameraPausedInBackground,
+        hasVideo &&
+            _localVideoEnabled &&
+            !_cameraPausedInBackground &&
+            !_onHold,
         cameraCaptureOptions: CameraCaptureOptions(
           cameraPosition: _isFrontCamera
               ? CameraPosition.front
@@ -1971,7 +2075,7 @@ class IsometrikCallController extends ChangeNotifier {
     final local = room?.localParticipant;
     if (local == null || room == null) return;
     try {
-      await local.setMicrophoneEnabled(!_muted);
+      await local.setMicrophoneEnabled(_micShouldBeOn);
       await _applySpeakerRoute();
       if (syncNativeMute) {
         await _syncNativeCallUiIndicators();
@@ -2005,6 +2109,121 @@ class IsometrikCallController extends ChangeNotifier {
   }
 
   // ---------------------------------------------------------------------------
+  // Hold
+  // ---------------------------------------------------------------------------
+
+  /// Puts the call on hold, or resumes it. See [setHold].
+  Future<void> toggleHold() => setHold(!_onHold);
+
+  /// On hold, this device stops sending its mic, camera and screen share and
+  /// stops receiving everyone else's audio; the others are told (see
+  /// [isParticipantOnHold]). [IsometrikCallPage] shows a hold screen instead
+  /// of the video; a custom UI should do the same. Resuming restores what was on before:
+  /// mute, camera and the screen share keep their own state.
+  ///
+  /// Only while the call is connected ([canHold]); resuming always works.
+  Future<void> setHold(bool onHold) async {
+    if (_holdBusy || onHold == _onHold) return;
+    if (onHold && !canHold) return;
+    _holdBusy = true;
+    _onHold = onHold;
+    if (onHold && _videoUpgradePending) {
+      unawaited(cancelVideoUpgradeRequest());
+    }
+    _safeNotify();
+    try {
+      await _applyHoldMedia();
+      await _publishHoldState();
+    } finally {
+      _holdBusy = false;
+      _safeNotify();
+    }
+  }
+
+  /// Pauses or restores local and remote media for [_onHold].
+  Future<void> _applyHoldMedia() async {
+    final room = _liveKit.currentRoom;
+    final local = room?.localParticipant;
+    if (room == null || local == null) return;
+    try {
+      await local.setMicrophoneEnabled(_micShouldBeOn);
+    } catch (e) {
+      IsometrikLog.w(_tag, 'hold: mic error: $e');
+    }
+    await _syncLocalMediaState();
+    // Mute the share instead of stopping it: resuming then needs no new
+    // system consent, and viewers skip muted shares meanwhile.
+    for (final publication in local.videoTrackPublications) {
+      if (!publication.isScreenShare) continue;
+      try {
+        if (_onHold) {
+          await publication.mute();
+        } else {
+          await publication.unmute();
+        }
+      } catch (e) {
+        IsometrikLog.w(_tag, 'hold: screen share error: $e');
+      }
+    }
+    for (final participant in room.remoteParticipants.values) {
+      for (final publication in participant.audioTrackPublications) {
+        await _applyHoldToRemote(publication);
+      }
+    }
+  }
+
+  /// Stops (on hold) or restarts one remote participant's audio.
+  ///
+  /// Video is left to adaptive stream: the call page shows no remote video
+  /// while on hold, so it pauses by itself; an explicit enable on resume
+  /// would keep off-screen video streaming for the rest of the call.
+  Future<void> _applyHoldToRemote(RemoteTrackPublication publication) async {
+    if (publication.kind != TrackType.AUDIO) return;
+    try {
+      if (_onHold) {
+        await publication.disable();
+      } else {
+        await publication.enable();
+      }
+    } catch (e) {
+      IsometrikLog.w(_tag, 'hold: remote track error: $e');
+    }
+  }
+
+  /// Tells everyone in the room whether this user is on hold.
+  Future<void> _publishHoldState() async {
+    final local = _liveKit.currentRoom?.localParticipant;
+    if (local == null) return;
+    try {
+      await local.publishData(
+        utf8.encode(jsonEncode(<String, Object>{'onHold': _onHold})),
+        reliable: true,
+        topic: holdDataTopic,
+      );
+    } catch (e) {
+      IsometrikLog.w(_tag, '[$meetingId] hold state publish failed', e);
+    }
+  }
+
+  void _onDataReceived(DataReceivedEvent e) {
+    if (e.topic != holdDataTopic) return;
+    final identity = e.participant?.identity;
+    if (identity == null) return;
+    bool? onHold;
+    try {
+      final decoded = jsonDecode(utf8.decode(e.data));
+      if (decoded is Map && decoded['onHold'] is bool) {
+        onHold = decoded['onHold'] as bool;
+      }
+    } catch (_) {}
+    if (onHold == null) return;
+    final changed = onHold
+        ? _remoteHeld.add(identity)
+        : _remoteHeld.remove(identity);
+    if (changed) _safeNotify();
+  }
+
+  // ---------------------------------------------------------------------------
   // Screen share
   // ---------------------------------------------------------------------------
 
@@ -2027,6 +2246,7 @@ class IsometrikCallController extends ChangeNotifier {
         (local == null || _status != IsometrikCallStatus.connected)) {
       return 'Screen sharing is available once the call connects.';
     }
+    if (enabled && _onHold) return 'Resume the call to share your screen.';
     _screenShareBusy = true;
     _safeNotify();
     try {
@@ -2195,6 +2415,8 @@ class IsometrikCallController extends ChangeNotifier {
     _roomListener = listener;
     listener
       ..on<TrackSubscribedEvent>((e) {
+        // On hold: media that arrives now stays paused too.
+        if (_onHold) unawaited(_applyHoldToRemote(e.publication));
         if (e.track is VideoTrack && !e.publication.isScreenShare) {
           _everHadVideo = true;
           unawaited(_preferSpeakerForVideo());
@@ -2238,6 +2460,7 @@ class IsometrikCallController extends ChangeNotifier {
       })
       // Drives the speaking indicator on camera-off tiles.
       ..on<ActiveSpeakersChangedEvent>((_) => _safeNotify())
+      ..on<DataReceivedEvent>(_onDataReceived)
       ..on<RoomReconnectingEvent>((_) => _setSelfReconnecting(true))
       ..on<RoomReconnectedEvent>((_) => _setSelfReconnecting(false))
       ..on<RoomDisconnectedEvent>((e) {
@@ -2257,6 +2480,8 @@ class IsometrikCallController extends ChangeNotifier {
       })
       ..on<ParticipantConnectedEvent>((e) {
         _disarmPeerWatchdog();
+        // Someone who joins late learns that this user is on hold.
+        if (_onHold) unawaited(_publishHoldState());
         if (isMultiParty) {
           _notice(
             IsometrikCallNotice(
@@ -2271,6 +2496,7 @@ class IsometrikCallController extends ChangeNotifier {
       })
       ..on<ParticipantDisconnectedEvent>((e) {
         _screenShareStartedAt.remove(e.participant.identity);
+        _remoteHeld.remove(e.participant.identity);
         if (room.remoteParticipants.isEmpty) _armPeerWatchdog(dropped: true);
         if (isMultiParty) {
           _notice(
@@ -2297,6 +2523,8 @@ class IsometrikCallController extends ChangeNotifier {
     _boundRoom = null;
     await listener?.dispose();
     _screenShareStartedAt.clear();
+    _remoteHeld.clear();
+    _onHold = false;
     await _stopAndroidCaptureService();
     // Without this the ReplayKit broadcast (red status bar) outlives the call.
     if (defaultTargetPlatform == TargetPlatform.iOS &&
@@ -2314,8 +2542,25 @@ class IsometrikCallController extends ChangeNotifier {
   }
 
   /// LiveKit's speaker preference (replaces the deprecated `Room.setSpeakerOn`).
+  ///
+  /// The loudspeaker is always *forced*: unforced, LiveKit lets a connected
+  /// headset win and, on iOS, clears our `.speaker` port override on every
+  /// engine event — the user could then never pick the speaker.
   static Future<void> _setLiveKitSpeaker(bool on) =>
-      AudioManager.instance.setSpeakerOutputPreferred(on);
+      debugSetSpeakerOutputPreferred(on, on);
+
+  static Future<void> _setLiveKitSpeakerOutput(bool preferred, bool force) {
+    final audio = AudioManager.instance;
+    // Android: every call makes LiveKit's AudioSwitch re-pick a device, which
+    // would undo an exact pick (earpiece with AirPods on). iOS re-applies on
+    // purpose (foreground / refresh paths re-assert the route).
+    if (defaultTargetPlatform == TargetPlatform.android &&
+        audio.isSpeakerOutputPreferred == preferred &&
+        audio.isSpeakerOutputForced == (preferred && force)) {
+      return Future<void>.value();
+    }
+    return audio.setSpeakerOutputPreferred(preferred, force: force);
+  }
 
   /// Handle incoming call acceptance — call accept API, then connect media.
   /// Typically called by the SDK's auto handler; exposed for manual use.
@@ -2364,6 +2609,7 @@ class IsometrikCallController extends ChangeNotifier {
     unawaited(_stopTone(restoreAudioMode: _connectedAt == null));
     unawaited(_stopOngoingCallService());
     _audioRoutesRefreshTimer?.cancel();
+    _routeSettleTimer?.cancel();
     _membersRefetchTimer?.cancel();
     unawaited(_hardwareDeviceSub?.cancel());
     unawaited(_mqttSub?.cancel());

@@ -70,6 +70,14 @@ class IsometrikFlutterCallPlugin :
     private var communicationDeviceListener: Any? = null
     private val emitAudioRoutesRunnable = Runnable { emitAudioRoutes() }
 
+    /** Route picked from the in-call menu, pinned again once LiveKit's AudioSwitch has re-picked. */
+    private var pinnedAudioRouteId: String? = null
+    private val repinAudioRouteRunnable = Runnable {
+        pinnedAudioRouteId?.let { applyAudioRoute(it) }
+        pinnedAudioRouteId = null
+        scheduleAudioRoutesEmit()
+    }
+
     companion object {
         private const val logTag = "IsometrikFlutterCall"
         private const val maxPendingEvents = 64
@@ -512,9 +520,7 @@ class IsometrikFlutterCallPlugin :
             "setMute" -> handleSetMute(call, result)
             "setSpeaker" -> handleSetSpeaker(call, result)
             "getAudioRoutes" -> result.success(buildAudioRoutes())
-            // Selection goes through flutter_webrtc's AudioSwitch from Dart
-            // (`Hardware.selectAudioOutput`) so the two never fight over the route.
-            "setAudioRoute" -> result.success(null)
+            "setAudioRoute" -> handleSetAudioRoute(call, result)
             "reportOutgoingCallConnected" -> handleReportOutgoingCallConnected(result)
             "scheduleHangup" -> handleScheduleHangup(call, result)
             "cancelScheduledHangup" -> {
@@ -764,6 +770,68 @@ class IsometrikFlutterCallPlugin :
         }
     }
 
+    /**
+     * Sends call audio to [routeId] (from [buildAudioRoutes]).
+     *
+     * Dart first sets LiveKit's speaker preference; LiveKit's AudioSwitch then picks a device by
+     * its priority list (Bluetooth > wired > earpiece / speaker). This pins the exact pick on top,
+     * e.g. the earpiece while Bluetooth is connected. The loudspeaker needs no pin: Dart forces it.
+     */
+    private fun handleSetAudioRoute(call: MethodCall, result: Result) {
+        val routeId = call.argument<String>("routeId")?.trim().orEmpty()
+        if (routeId.isEmpty()) {
+            result.error("invalid_args", "routeId is required", null)
+            return
+        }
+        clearPinnedAudioRoute()
+        if (routeId == "speaker") {
+            result.success(null)
+            return
+        }
+        if (!applyAudioRoute(routeId)) {
+            result.error("route_unavailable", "Audio route $routeId is not available", null)
+            return
+        }
+        // AudioSwitch re-picks on its own thread right after the Dart preference call.
+        pinnedAudioRouteId = routeId
+        mainHandler.postDelayed(repinAudioRouteRunnable, 350)
+        scheduleAudioRoutesEmit()
+        result.success(null)
+    }
+
+    private fun clearPinnedAudioRoute() {
+        mainHandler.removeCallbacks(repinAudioRouteRunnable)
+        pinnedAudioRouteId = null
+    }
+
+    @Suppress("DEPRECATION")
+    private fun applyAudioRoute(routeId: String): Boolean {
+        val am = audioManager() ?: return false
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val device = am.availableCommunicationDevices
+                    .firstOrNull { routeIdForDeviceType(it.type) == routeId } ?: return false
+                am.communicationDevice?.id == device.id || am.setCommunicationDevice(device)
+            } else {
+                val present = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                    .any { routeIdForDeviceType(it.type) == routeId }
+                if (!present) return false
+                am.isSpeakerphoneOn = false
+                if (routeId == "bluetooth") {
+                    am.startBluetoothSco()
+                    am.isBluetoothScoOn = true
+                } else if (am.isBluetoothScoOn) {
+                    am.stopBluetoothSco()
+                    am.isBluetoothScoOn = false
+                }
+                true
+            }
+        } catch (t: Throwable) {
+            Log.w(logTag, "setAudioRoute($routeId) failed", t)
+            false
+        }
+    }
+
     /** Debounced: AudioSwitch re-selects a device right after a connect / disconnect. */
     private fun scheduleAudioRoutesEmit() {
         mainHandler.removeCallbacks(emitAudioRoutesRunnable)
@@ -807,6 +875,7 @@ class IsometrikFlutterCallPlugin :
 
     private fun unregisterAudioRouteObservers() {
         mainHandler.removeCallbacks(emitAudioRoutesRunnable)
+        clearPinnedAudioRoute()
         val am = audioManager()
         audioDeviceCallback?.let { am?.unregisterAudioDeviceCallback(it) }
         audioDeviceCallback = null
@@ -822,6 +891,8 @@ class IsometrikFlutterCallPlugin :
 
     private fun handleSetSpeaker(call: MethodCall, result: Result) {
         val isSpeakerOn = call.argument<Boolean>("isSpeakerOn") ?: false
+        // A plain speaker / earpiece toggle replaces any route picked from the menu.
+        clearPinnedAudioRoute()
         sendEvent(
             "speakerUpdated",
             mapOf(

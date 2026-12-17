@@ -35,41 +35,13 @@ Future<IsometrikAudioRoute?> _showAudioRouteMenu({
   ];
   if (visible.isEmpty) return Future<IsometrikAudioRoute?>.value();
 
-  final anchorBox = anchorKey.currentContext?.findRenderObject() as RenderBox?;
-  final overlayBox =
-      Navigator.of(context).overlay?.context.findRenderObject() as RenderBox?;
-  Rect? anchor;
-  if (anchorBox != null && overlayBox != null && anchorBox.hasSize) {
-    final topLeft = anchorBox.localToGlobal(Offset.zero, ancestor: overlayBox);
-    anchor = topLeft & anchorBox.size;
-  }
-
-  return showGeneralDialog<IsometrikAudioRoute>(
+  return _showCallPopup<IsometrikAudioRoute>(
     context: context,
-    barrierDismissible: true,
+    anchorKey: anchorKey,
     barrierLabel: strings.audioOutput,
-    barrierColor: Colors.transparent,
-    transitionDuration: const Duration(milliseconds: 160),
-    pageBuilder: (BuildContext dialogContext, _, _) =>
-        IsometrikCallThemeScope.wrap(
-          theme: theme,
-          strings: strings,
-          child: _AudioRouteMenu(anchor: anchor, routes: visible),
-        ),
-    transitionBuilder: (_, Animation<double> animation, _, Widget child) {
-      final curved = CurvedAnimation(
-        parent: animation,
-        curve: Curves.easeOutCubic,
-      );
-      return FadeTransition(
-        opacity: curved,
-        child: ScaleTransition(
-          scale: Tween<double>(begin: 0.92, end: 1).animate(curved),
-          alignment: Alignment.bottomCenter,
-          child: child,
-        ),
-      );
-    },
+    theme: theme,
+    strings: strings,
+    builder: (Rect? anchor) => _AudioRouteMenu(anchor: anchor, routes: visible),
   );
 }
 
@@ -80,54 +52,11 @@ class _AudioRouteMenu extends StatelessWidget {
   final Rect? anchor;
   final List<IsometrikAudioRoute> routes;
 
-  static const double _width = 260;
-  static const double _rowHeight = 52;
-
   @override
   Widget build(BuildContext context) {
-    final screen = MediaQuery.sizeOf(context);
-    final padding = MediaQuery.paddingOf(context);
-    final a =
-        anchor ??
-        Rect.fromCenter(
-          center: Offset(screen.width / 2, screen.height - padding.bottom - 60),
-          width: IsometrikCallThemeScope.of(context).controlButtonSize,
-          height: IsometrikCallThemeScope.of(context).controlButtonSize,
-        );
-    final left = (a.center.dx - _width / 2)
-        .clamp(12.0, math.max(12.0, screen.width - _width - 12))
-        .toDouble();
-    // Sit just above the button, overlapping the bar like WhatsApp.
-    final bottom = screen.height - a.top + 6;
-
-    return Stack(
-      children: <Widget>[
-        Positioned(
-          left: left,
-          bottom: bottom,
-          width: _width,
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(22),
-            child: BackdropFilter(
-              filter: ImageFilter.blur(sigmaX: 30, sigmaY: 30),
-              child: Material(
-                color: IsometrikCallThemeScope.of(
-                  context,
-                ).surfaceColor.withValues(alpha: 0.88),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 6),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: <Widget>[
-                      for (final route in routes) _row(context, route),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ),
-      ],
+    return _CallPopupPanel(
+      anchor: anchor,
+      children: <Widget>[for (final route in routes) _row(context, route)],
     );
   }
 
@@ -148,7 +77,7 @@ class _AudioRouteMenu extends StatelessWidget {
     return InkWell(
       onTap: () => Navigator.of(context).pop(route),
       child: SizedBox(
-        height: _rowHeight,
+        height: _CallPopupPanel.rowHeight,
         child: Row(
           children: <Widget>[
             SizedBox(

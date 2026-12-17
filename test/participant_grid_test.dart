@@ -156,4 +156,74 @@ void main() {
       expect(find.byType(Row), findsNothing);
     });
   });
+
+  group('IsometrikParticipantStrip', () {
+    Future<void> pumpStrip(
+      WidgetTester tester, {
+      required int tiles,
+      Axis axis = Axis.horizontal,
+    }) {
+      return tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: Center(
+            child: SizedBox(
+              width: 390,
+              height: 390,
+              child: Align(
+                alignment: Alignment.topLeft,
+                child: IsometrikParticipantStrip(
+                  tiles: _tiles(tiles),
+                  axis: axis,
+                  tileSize: const Size(84, 112),
+                  spacing: 6,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    Rect rect(WidgetTester tester, int i) =>
+        tester.getRect(find.byKey(ValueKey<String>('tile$i')));
+
+    testWidgets('horizontal: one row of fixed-size tiles, centred', (
+      tester,
+    ) async {
+      await pumpStrip(tester, tiles: 2);
+      final a = rect(tester, 0);
+      final b = rect(tester, 1);
+      expect(a.size, const Size(84, 112));
+      expect(b.top, a.top);
+      expect(b.left - a.right, closeTo(6, 0.1));
+      final strip = tester.getRect(find.byType(IsometrikParticipantStrip));
+      expect(strip.height, 112);
+      // 2 tiles + gap = 174 wide, centred in 390.
+      expect(a.left - strip.left, closeTo((390 - 174) / 2, 0.1));
+    });
+
+    testWidgets('vertical: tiles stacked in one column', (tester) async {
+      await pumpStrip(tester, tiles: 3, axis: Axis.vertical);
+      final a = rect(tester, 0);
+      final b = rect(tester, 1);
+      expect(a.size, const Size(84, 112));
+      expect(b.left, a.left);
+      expect(b.top - a.bottom, closeTo(6, 0.1));
+      expect(tester.getSize(find.byType(IsometrikParticipantStrip)).width, 84);
+    });
+
+    testWidgets('more tiles than fit scroll from the start', (tester) async {
+      await pumpStrip(tester, tiles: 10);
+      final strip = tester.getRect(find.byType(IsometrikParticipantStrip));
+      expect(rect(tester, 0).left, closeTo(strip.left, 0.1));
+      expect(find.byKey(const ValueKey<String>('tile9')), findsNothing);
+      await tester.dragUntilVisible(
+        find.byKey(const ValueKey<String>('tile9')),
+        find.byType(ListView),
+        const Offset(-200, 0),
+      );
+      expect(find.byKey(const ValueKey<String>('tile9')), findsOneWidget);
+    });
+  });
 }

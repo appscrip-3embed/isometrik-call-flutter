@@ -133,6 +133,25 @@ aware of:
   "No answer to your video request".
 * Redesigned video request card and an "Asking to switch to video…" chip with
   Cancel.
+* **The call never loses its screen** — when the app opens another screen over
+  a live call (e.g. the user taps a chat notification) or its navigation
+  removes the call page (`pushAndRemoveUntil`, `pushReplacement`, go_router
+  `go`), the call moves to the floating window; tap it to return.
+  `IsometrikCallPageConfig.minimizeWhenHidden: false` turns this off.
+* **Hold call** and a **More (⋯) menu** — the control bar's screen-share
+  button is now a ⋯ button whose menu has *Hold call* and *Share screen*. On
+  hold, mic, camera and screen share pause and remote audio stops; the others
+  see "‹name› put you on hold". `IsometrikCallPageConfig.showHoldButton`;
+  `IsometrikCallController.setHold` / `toggleHold` / `isOnHold` /
+  `isParticipantOnHold`; new `IsometrikCallStrings` entries for the menu and
+  hold texts.
+* **Screen share keeps people visible** (as in Teams) — while someone
+  presents, the shared screen is on stage with a strip of participant tiles
+  under it (beside it in landscape): presenter first, you last, camera or
+  avatar, mute badge and speaking border. A handle collapses the strip to give
+  the screen the full area. New `IsometrikParticipantStrip` widget and
+  `IsometrikCallStrings.showParticipants` / `hideParticipants`. Sharing from
+  an audio call no longer switches the sharer to an empty video layout.
 * Accessibility labels on every control; text scale capped so large fonts do
   not break the layout.
 * `headerBuilder`, `statusTextStyle`, `peerNameTextStyle` and

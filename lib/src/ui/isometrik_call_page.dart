@@ -19,6 +19,7 @@ import 'participant_grid.dart';
 part 'add_people_sheet.dart';
 part 'audio_route_menu.dart';
 part 'call_controls_bar.dart';
+part 'more_options_menu.dart';
 part 'participants_sheet.dart';
 
 const Size _kMinimizedWindowSize = Size(124, 176);
@@ -42,6 +43,7 @@ class IsometrikCallPageConfig {
     this.encryptionLabelText = 'End-to-end encrypted',
     this.showVideoUpgradeButton = true,
     this.showScreenShareButton = true,
+    this.showHoldButton = true,
     this.allowScreenShareZoom = true,
     this.screenShareMaxZoom = 4.0,
     this.localDisplayName,
@@ -67,6 +69,7 @@ class IsometrikCallPageConfig {
     this.resolveImageUrl,
     this.allowAddParticipants = false,
     this.showAudioRoutePicker = true,
+    this.minimizeWhenHidden = true,
   });
 
   /// Colors, font, shapes. Defaults to [IsometrikCallTheme] (dark).
@@ -92,6 +95,12 @@ class IsometrikCallPageConfig {
   /// iOS also needs a Broadcast Upload Extension in the host app — see
   /// INTEGRATION.md "Screen sharing".
   final bool showScreenShareButton;
+
+  /// Show "Hold call" in the More (⋯) menu of the default control bar. On
+  /// hold, this user's mic, camera and screen share pause, they hear nobody,
+  /// and the others see "‹name› put you on hold". See
+  /// [IsometrikCallController.setHold].
+  final bool showHoldButton;
 
   /// Let viewers pinch, drag and double-tap to zoom into a remote participant's
   /// shared screen.
@@ -201,6 +210,18 @@ class IsometrikCallPageConfig {
   /// When AirPods / a headset / car audio is connected, the audio button
   /// opens an output picker instead of toggling the speaker.
   final bool showAudioRoutePicker;
+
+  /// Keep a live call on screen when the app navigates away from it.
+  ///
+  /// When another full-screen route covers the call page (e.g. the user taps
+  /// a chat notification and the app opens the chat), or the app's
+  /// navigation removes it (`pushAndRemoveUntil`, `pushReplacement`,
+  /// go_router `go`, …), the call switches to the floating window, as the
+  /// minimize button does. Tap the window to return to the call.
+  ///
+  /// Not while the SDK's in-app incoming screen covers the call (call
+  /// waiting). Turn off only if your app shows its own "return to call" UI.
+  final bool minimizeWhenHidden;
 }
 
 /// A remote participant's display name and photo, as given by
@@ -328,6 +349,9 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
   /// Zoom level shown in the chip, rounded to 0.1 (1.0 = not zoomed). Only
   /// this is in page state, so pinching does not rebuild the page every frame.
   double _shareZoomLevel = 1;
+
+  /// Participant strip under a shared screen is hidden (handle toggles it).
+  bool _shareStripCollapsed = false;
   bool _allowNextPop = false;
   bool _showLocalInFullscreen = false;
   Offset? _pipOffset;
@@ -336,6 +360,7 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
   _PipCorner _pipCorner = _PipCorner.bottomRight;
   bool _incomingBlurRevealed = false;
   final GlobalKey _audioButtonKey = GlobalKey();
+  final GlobalKey _moreButtonKey = GlobalKey();
 
   static const Size _pipSize = Size(122, 178);
   static const EdgeInsets _pipEdgePadding = EdgeInsets.fromLTRB(
@@ -353,6 +378,13 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
   StreamSubscription<IsometrikCallNotice>? _noticeSub;
   String? _noticeText;
   Timer? _noticeTimer;
+
+  /// False while another opaque route fully covers this page.
+  ValueListenable<bool>? _tickerMode;
+
+  /// Kept for [dispose], where the tree can no longer be looked up: the
+  /// floating window goes into this navigator's overlay.
+  NavigatorState? _rootNavigator;
 
   /// 1:1 with a single remote: label that tile with the host-provided peer.
   /// Never in a group call — there [IsometrikCallController.peerName] is the
@@ -441,6 +473,80 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _rootNavigator =
+        Navigator.maybeOf(context, rootNavigator: true) ??
+        Navigator.maybeOf(context);
+    // getValuesNotifier replaces this only from Flutter 3.35; the package
+    // still supports older Flutter.
+    // ignore: deprecated_member_use
+    final tickerMode = TickerMode.getNotifier(context);
+    if (!identical(tickerMode, _tickerMode)) {
+      _tickerMode?.removeListener(_onTickerModeChanged);
+      _tickerMode = tickerMode..addListener(_onTickerModeChanged);
+    }
+  }
+
+  /// The call still needs a screen: not ended, not already minimized.
+  bool get _callNeedsScreen =>
+      _cfg.minimizeWhenHidden &&
+      !_ctrl.isMinimized &&
+      _ctrl.status != IsometrikCallStatus.ended;
+
+  void _onTickerModeChanged() {
+    if (_tickerMode?.value ?? true) return;
+    // Fires while the overlay rebuilds; change routes after the frame.
+    WidgetsBinding.instance.addPostFrameCallback((_) => _minimizeIfCovered());
+  }
+
+  /// Another full-screen route now covers this page (e.g. the app opened a
+  /// chat from a notification). Move the call to the floating window, and
+  /// drop this hidden route: tapping the window opens the call on top.
+  void _minimizeIfCovered() {
+    if (!mounted || (_tickerMode?.value ?? true) || !_callNeedsScreen) return;
+    // Call waiting: the SDK's own incoming screen is on top of this call.
+    if (_ctrl.sdk.inAppIncomingCall.value != null) return;
+    final route = ModalRoute.of(context);
+    final navigator = route?.navigator;
+    if (route == null || navigator == null) return;
+    if (!route.isActive || route.isCurrent) return;
+    IsometrikLog.d('CallPage', 'call page covered; showing floating window');
+    unawaited(_disposeLocalPreviewTrack());
+    _ctrl.setMinimized(true);
+    _IsometrikMinimizedCallOverlay.show(
+      context: _rootNavigator?.context ?? context,
+      controller: _ctrl,
+      config: _cfg,
+    );
+    navigator.removeRoute(route);
+  }
+
+  /// The app's navigation removed this page while the call is live: show the
+  /// floating window so the call is not left without any UI.
+  void _minimizeIfRemoved() {
+    if (!_callNeedsScreen) return;
+    final navigator = _rootNavigator;
+    if (navigator == null) return;
+    final ctrl = _ctrl;
+    final cfg = _cfg;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!navigator.mounted) return;
+      if (ctrl.isMinimized || ctrl.status == IsometrikCallStatus.ended) return;
+      // Another call page for this call is on screen (e.g. pushReplacement).
+      if (_IsometrikCallViewRegistry.isVisible(ctrl.meetingId)) return;
+      IsometrikLog.d('CallPage', 'call page removed; showing floating window');
+      ctrl.setMinimized(true);
+      _IsometrikMinimizedCallOverlay.show(
+        context: navigator.context,
+        controller: ctrl,
+        config: cfg,
+      );
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  @override
   void didUpdateWidget(covariant IsometrikCallPage oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller.meetingId != widget.controller.meetingId) {
@@ -452,6 +558,8 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _IsometrikCallViewRegistry.markHidden(_ctrl.meetingId);
+    _tickerMode?.removeListener(_onTickerModeChanged);
+    _minimizeIfRemoved();
     _ctrl.stateChanges.removeListener(_onControllerChanged);
     unawaited(_noticeSub?.cancel());
     _noticeTimer?.cancel();
@@ -721,19 +829,27 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
     final remoteShare = _ctrl.remoteScreenShare;
     final remoteCount =
         _ctrl.liveKit.currentRoom?.remoteParticipants.length ?? 0;
+    // On hold: no remote video on screen (adaptive stream then pauses it).
+    final onHold = _ctrl.isOnHold && !isEnded;
     // Video layout as soon as anyone has a camera on — including the other
     // side of an audio call that turned theirs on.
     final showVideoLayout =
-        _ctrl.hasVideo || remoteShare != null || _ctrl.hasAnyVideoStreaming;
+        !onHold &&
+        (_ctrl.hasVideo || remoteShare != null || _ctrl.hasAnyVideoStreaming);
     // Group calls (audio or video) share one tile grid once someone joined.
     final showGrid =
-        remoteShare == null && _ctrl.isMultiParty && remoteCount > 0;
+        !onHold && remoteShare == null && _ctrl.isMultiParty && remoteCount > 0;
+    // 1:1: the other person put this call on hold.
+    final peerOnHold = !onHold && !_ctrl.isMultiParty && _ctrl.isRemoteOnHold;
+    final showLocalShareBanner = _ctrl.isScreenSharing && !onHold;
     final mediaPadding = MediaQuery.paddingOf(context);
     final topInset = mediaPadding.top;
     final bottomInset = mediaPadding.bottom;
 
     final Widget body;
-    if (remoteShare != null) {
+    if (onHold) {
+      body = _buildHoldBody(key: const ValueKey('hold_layout'));
+    } else if (remoteShare != null) {
       body = _buildScreenShareBody(
         key: const ValueKey('screen_share_layout'),
         share: remoteShare,
@@ -860,7 +976,8 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
                 child: _buildPermissionFallbackCard(),
               ),
             if (!isEnded &&
-                (_ctrl.isScreenSharing ||
+                (showLocalShareBanner ||
+                    peerOnHold ||
                     (_ctrl.isVideoUpgradePending && videoReq == null)))
               Positioned(
                 left: 12,
@@ -869,11 +986,15 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: <Widget>[
+                    if (peerOnHold) _buildPeerOnHoldBanner(),
+                    if (peerOnHold &&
+                        (showLocalShareBanner || _ctrl.isVideoUpgradePending))
+                      const SizedBox(height: 8),
                     if (_ctrl.isVideoUpgradePending && videoReq == null)
                       _buildVideoUpgradePendingChip(),
-                    if (_ctrl.isScreenSharing && _ctrl.isVideoUpgradePending)
+                    if (showLocalShareBanner && _ctrl.isVideoUpgradePending)
                       const SizedBox(height: 8),
-                    if (_ctrl.isScreenSharing) _buildLocalScreenShareBanner(),
+                    if (showLocalShareBanner) _buildLocalScreenShareBanner(),
                   ],
                 ),
               ),
@@ -977,20 +1098,43 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
     final remotes =
         room?.remoteParticipants.values.toList() ?? <RemoteParticipant>[];
     final offStyle = _cameraOffStyle(context);
-    final canFlipCamera =
-        _ctrl.status != IsometrikCallStatus.ended &&
-        !_ctrl.hasMissingPermissions &&
-        _ctrl.isLocalVideoEnabled;
-    final localTrack = _ctrl.isLocalVideoEnabled
-        ? _firstVideoTrack(room?.localParticipant)
-        : null;
-    final tiles = <Widget>[
+    final tiles = _remoteGridTiles(remotes, offStyle);
+    final self = _selfGridTile(offStyle);
+    return DecoratedBox(
+      key: key,
+      decoration: _backgroundDecoration,
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(8, topInset + 96, 8, bottomInset + 116),
+        child: IsometrikParticipantGrid(
+          tiles: tiles,
+          pinned: self,
+          spacing: theme.tileSpacing,
+        ),
+      ),
+    );
+  }
+
+  /// One [_GridTile] per remote, in [remotes] order (the room's order, so
+  /// "Participant N" fallback names stay stable). Shared by the group grid and
+  /// the strip under a shared screen.
+  List<Widget> _remoteGridTiles(
+    List<RemoteParticipant> remotes,
+    _CameraOffStyle offStyle,
+  ) {
+    // 1:1 shows the name and photo the host app passed in.
+    final usePeer = _usesPeerForSingleRemote(remotes.length);
+    return <Widget>[
       for (var i = 0; i < remotes.length; i++)
         Builder(
           key: ValueKey<String>('tile_${remotes[i].identity}'),
           builder: (BuildContext context) {
             final participant = remotes[i];
-            final profile = _profileFor(participant, i + 1);
+            final profile = usePeer
+                ? IsometrikParticipantProfile(
+                    name: _ctrl.peerName,
+                    imageUrl: _ctrl.peerImageUrl,
+                  )
+                : _profileFor(participant, i + 1);
             return _GridTile(
               label: profile.name,
               track: _firstVideoTrack(participant),
@@ -1000,12 +1144,24 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
                 isSpeaking: participant.isSpeaking,
               ),
               micOff: !participant.isMicrophoneEnabled(),
+              onHold: _ctrl.isParticipantOnHold(participant.identity),
               offStyle: offStyle,
             );
           },
         ),
     ];
-    final self = _GridTile(
+  }
+
+  /// Your own tile: camera (with flip button when there is room) or avatar.
+  Widget _selfGridTile(_CameraOffStyle offStyle) {
+    final canFlipCamera =
+        _ctrl.status != IsometrikCallStatus.ended &&
+        !_ctrl.hasMissingPermissions &&
+        _ctrl.isLocalVideoEnabled;
+    final localTrack = _ctrl.isLocalVideoEnabled
+        ? _firstVideoTrack(_ctrl.liveKit.currentRoom?.localParticipant)
+        : null;
+    return _GridTile(
       key: const ValueKey<String>('tile_self'),
       label: _str.you,
       track: localTrack,
@@ -1021,18 +1177,6 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
               onTap: () =>
                   _runAction(_ctrl.flipCamera, label: 'flip_camera_grid'),
             ),
-    );
-    return DecoratedBox(
-      key: key,
-      decoration: _backgroundDecoration,
-      child: Padding(
-        padding: EdgeInsets.fromLTRB(8, topInset + 96, 8, bottomInset + 116),
-        child: IsometrikParticipantGrid(
-          tiles: tiles,
-          pinned: self,
-          spacing: theme.tileSpacing,
-        ),
-      ),
     );
   }
 
@@ -1550,11 +1694,7 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
     // per `videoUpgradeMode`); hidden when upgrades are disabled.
     final showCamera =
         isVideoCall || (_cfg.showVideoUpgradeButton && _ctrl.canToggleCamera);
-    final shareDisabled =
-        isDisabled ||
-        _ctrl.isScreenShareBusy ||
-        _ctrl.status != IsometrikCallStatus.connected ||
-        _ctrl.liveKit.currentRoom == null;
+    final onHold = _ctrl.isOnHold;
 
     // With AirPods etc. the icon shows the active output; highlighted when
     // audio isn't on the earpiece.
@@ -1569,15 +1709,15 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
 
     return _CallControlBar(
       items: <_CallControlItem>[
-        if (_cfg.showScreenShareButton && _ctrl.isScreenShareSupported)
+        if (_hasMoreMenu)
           _CallControlItem(
-            icon: _ctrl.isScreenSharing
-                ? Icons.stop_screen_share_rounded
-                : Icons.screen_share_rounded,
-            isActive: _ctrl.isScreenSharing,
-            isDisabled: shareDisabled,
-            onTap: shareDisabled ? null : _toggleScreenShare,
-            semanticLabel: s.shareScreen,
+            buttonKey: _moreButtonKey,
+            icon: Icons.more_horiz_rounded,
+            // Keeps hold / sharing visible while the menu is closed.
+            isActive: onHold || _ctrl.isScreenSharing,
+            isDisabled: isEnded,
+            onTap: isEnded ? null : () => unawaited(_openMoreMenu()),
+            semanticLabel: s.moreOptions,
           ),
         _CallControlItem(
           buttonKey: _audioButtonKey,
@@ -1595,8 +1735,8 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
             isActive:
                 (isVideoCall && _ctrl.isLocalVideoEnabled) ||
                 _ctrl.isVideoUpgradePending,
-            isDisabled: isDisabled || _ctrl.isPublishBusy,
-            onTap: isDisabled
+            isDisabled: isDisabled || _ctrl.isPublishBusy || onHold,
+            onTap: isDisabled || onHold
                 ? null
                 : () => _runAction(_ctrl.toggleCamera, label: 'camera'),
             semanticLabel: s.camera,
@@ -1654,6 +1794,140 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
     );
   }
 
+  bool get _showShareEntry =>
+      _cfg.showScreenShareButton && _ctrl.isScreenShareSupported;
+
+  /// The More (⋯) button is shown when it has at least one entry.
+  bool get _hasMoreMenu => _cfg.showHoldButton || _showShareEntry;
+
+  /// Entries of the More (⋯) menu, built when it opens.
+  List<_MoreMenuItem> _moreMenuItems() {
+    final s = _str;
+    final isDisabled =
+        _ctrl.status == IsometrikCallStatus.ended ||
+        _ctrl.hasMissingPermissions;
+    final onHold = _ctrl.isOnHold;
+    final sharing = _ctrl.isScreenSharing;
+    final shareDisabled =
+        isDisabled ||
+        _ctrl.isScreenShareBusy ||
+        _ctrl.status != IsometrikCallStatus.connected ||
+        _ctrl.liveKit.currentRoom == null ||
+        // Sharing starts only on an active call; stopping always works.
+        (onHold && !sharing);
+    return <_MoreMenuItem>[
+      if (_cfg.showHoldButton)
+        _MoreMenuItem(
+          icon: onHold ? Icons.play_arrow_rounded : Icons.pause_rounded,
+          label: onHold ? s.resumeCall : s.holdCall,
+          isActive: onHold,
+          isDisabled:
+              isDisabled || _ctrl.isHoldBusy || (!onHold && !_ctrl.canHold),
+          onSelected: _toggleHold,
+        ),
+      if (_showShareEntry)
+        _MoreMenuItem(
+          icon: sharing
+              ? Icons.stop_screen_share_rounded
+              : Icons.screen_share_rounded,
+          label: sharing ? s.stopSharing : s.shareScreen,
+          isActive: sharing,
+          isDisabled: shareDisabled,
+          onSelected: _toggleScreenShare,
+        ),
+    ];
+  }
+
+  Future<void> _openMoreMenu() => _showMoreOptionsMenu(
+    context: context,
+    anchorKey: _moreButtonKey,
+    items: _moreMenuItems(),
+    theme: _theme,
+    strings: _str,
+  );
+
+  void _toggleHold() => _runAction(_ctrl.toggleHold, label: 'toggle_hold');
+
+  /// Full screen while this user has the call on hold.
+  Widget _buildHoldBody({Key? key}) {
+    final theme = _theme;
+    return DecoratedBox(
+      key: key,
+      decoration: _backgroundDecoration,
+      child: Center(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Container(
+                width: 96,
+                height: 96,
+                decoration: BoxDecoration(
+                  color: theme.surfaceColor.withValues(alpha: 0.6),
+                  shape: BoxShape.circle,
+                ),
+                child: Icon(
+                  Icons.pause_rounded,
+                  size: 48,
+                  color: theme.onSurfaceColor,
+                ),
+              ),
+              const SizedBox(height: 20),
+              Text(
+                _str.callOnHold,
+                textAlign: TextAlign.center,
+                style: theme.resolvedTitleStyle.merge(_cfg.peerNameTextStyle),
+              ),
+              const SizedBox(height: 24),
+              FilledButton.icon(
+                onPressed: _ctrl.isHoldBusy ? null : _toggleHold,
+                style: FilledButton.styleFrom(
+                  backgroundColor: theme.accentColor,
+                  foregroundColor: theme.onAccentColor,
+                  shape: const StadiumBorder(),
+                ),
+                icon: const Icon(Icons.play_arrow_rounded),
+                label: Text(_str.resume),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 1:1: the other person put the call on hold.
+  Widget _buildPeerOnHoldBanner() {
+    final theme = _theme;
+    final peer = _ctrl.peerName.trim();
+    final name = peer.isNotEmpty ? peer : _str.participantFallbackName(1);
+    return Center(
+      child: Material(
+        color: theme.surfaceColor.withValues(alpha: 0.94),
+        shape: const StadiumBorder(),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Icon(Icons.pause_rounded, color: theme.accentColor, size: 18),
+              const SizedBox(width: 8),
+              Flexible(
+                child: Text(
+                  _str.peerPutYouOnHold(name),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.resolvedBodyStyle.copyWith(fontSize: 13),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   void _toggleScreenShare() {
     _runAction(() async {
       final message = await _ctrl.toggleScreenShare();
@@ -1706,11 +1980,13 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
     );
   }
 
-  /// A new shared screen always starts fitted to the view.
+  /// A new shared screen always starts fitted to the view, with the
+  /// participant strip showing.
   void _syncShareZoomTrack(String sid) {
     if (_shareZoomTrackSid == sid) return;
     final first = _shareZoomTrackSid == null;
     _shareZoomTrackSid = sid;
+    _shareStripCollapsed = false; // people are visible when a share starts
     if (first) return;
     _shareZoomAnim.stop();
     _shareZoomTween = null;
@@ -1757,17 +2033,28 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
     return _profileFor(participant, 1).name;
   }
 
-  /// Remote participant is presenting: shared screen fills the view (contain,
-  /// so nothing is cropped) with the local camera as a small preview.
+  /// Remote participant is presenting: the shared screen on stage (contain,
+  /// so nothing is cropped) and everyone in a strip under it — beside it in
+  /// landscape — presenter first, you last. The strip can be collapsed.
   Widget _buildScreenShareBody({
     Key? key,
     required ({RemoteParticipant participant, VideoTrack track}) share,
     required double bottomInset,
   }) {
     final room = _ctrl.liveKit.currentRoom;
-    final localCamera = _ctrl.isLocalVideoEnabled
-        ? _firstVideoTrack(room?.localParticipant)
-        : null;
+    final remotes =
+        room?.remoteParticipants.values.toList() ?? <RemoteParticipant>[];
+    final offStyle = _cameraOffStyle(context);
+    final remoteTiles = _remoteGridTiles(remotes, offStyle);
+    final presenterAt = remotes.indexWhere(
+      (RemoteParticipant p) => p.identity == share.participant.identity,
+    );
+    final people = <Widget>[
+      if (presenterAt >= 0) remoteTiles[presenterAt],
+      for (var i = 0; i < remoteTiles.length; i++)
+        if (i != presenterAt) remoteTiles[i],
+      _selfGridTile(offStyle),
+    ];
     final topInset = MediaQuery.paddingOf(context).top;
     final zoomable = _cfg.allowScreenShareZoom && _shareMaxZoom > 1;
     Widget screen = VideoTrackRenderer(
@@ -1794,6 +2081,7 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
         ),
       );
     }
+    final spacing = _theme.tileSpacing;
     return Stack(
       key: key,
       fit: StackFit.expand,
@@ -1802,9 +2090,59 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
         Padding(
           padding: EdgeInsets.only(
             top: topInset + 96,
-            bottom: bottomInset + 104,
+            bottom: bottomInset + 112,
           ),
-          child: screen,
+          child: LayoutBuilder(
+            builder: (BuildContext context, BoxConstraints constraints) {
+              final landscape = constraints.maxWidth > constraints.maxHeight;
+              final axis = landscape ? Axis.vertical : Axis.horizontal;
+              final strip = _shareStripCollapsed
+                  ? const SizedBox.shrink()
+                  : Padding(
+                      padding: landscape
+                          ? EdgeInsets.only(right: 8 + spacing)
+                          : const EdgeInsets.symmetric(horizontal: 8),
+                      child: IsometrikParticipantStrip(
+                        key: const ValueKey<String>('screen_share_strip'),
+                        tiles: people,
+                        axis: axis,
+                        tileSize: landscape
+                            ? const Size(128, 96)
+                            : const Size(84, 112),
+                        spacing: spacing,
+                      ),
+                    );
+              final children = <Widget>[
+                Expanded(child: screen),
+                Center(
+                  child: Padding(
+                    padding: EdgeInsets.all(spacing),
+                    child: _buildShareStripHandle(
+                      axis: axis,
+                      count: people.length,
+                    ),
+                  ),
+                ),
+                AnimatedSize(
+                  duration: const Duration(milliseconds: 220),
+                  curve: Curves.easeOutCubic,
+                  alignment: landscape
+                      ? Alignment.centerLeft
+                      : Alignment.topCenter,
+                  child: strip,
+                ),
+              ];
+              return landscape
+                  ? Row(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: children,
+                    )
+                  : Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: children,
+                    );
+            },
+          ),
         ),
         Positioned(
           top: topInset + 100,
@@ -1846,22 +2184,56 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
             right: 0,
             child: Center(child: _buildShareZoomChip()),
           ),
-        if (localCamera != null)
-          Positioned(
-            right: 16,
-            bottom: bottomInset + 116,
-            width: 96,
-            height: 140,
-            child: _VideoTile(
-              label: _str.you,
-              track: localCamera,
-              name: _selfName,
-              borderRadius: 14,
-              showLabelPill: false,
-              ignoreVideoGestures: true,
+      ],
+    );
+  }
+
+  /// Small pill that hides / shows the participant strip under (or, in
+  /// landscape, beside) a shared screen. Collapsed, it shows how many people
+  /// are in the call.
+  Widget _buildShareStripHandle({required Axis axis, required int count}) {
+    final collapsed = _shareStripCollapsed;
+    final horizontal = axis == Axis.horizontal;
+    final chevron = horizontal
+        ? (collapsed
+              ? Icons.keyboard_arrow_up_rounded
+              : Icons.keyboard_arrow_down_rounded)
+        : (collapsed
+              ? Icons.chevron_left_rounded
+              : Icons.chevron_right_rounded);
+    final label = collapsed ? _str.showParticipants : _str.hideParticipants;
+    final color = _theme.onSurfaceColor;
+    return Tooltip(
+      message: label,
+      child: Material(
+        color: _theme.scrimColor,
+        shape: const StadiumBorder(),
+        child: InkWell(
+          key: const ValueKey<String>('screen_share_strip_toggle'),
+          customBorder: const StadiumBorder(),
+          onTap: () => setState(() => _shareStripCollapsed = !collapsed),
+          child: Padding(
+            padding: horizontal
+                ? const EdgeInsets.symmetric(horizontal: 14, vertical: 2)
+                : const EdgeInsets.symmetric(horizontal: 2, vertical: 14),
+            child: Flex(
+              direction: axis,
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Icon(chevron, color: color, size: 20),
+                if (collapsed) ...<Widget>[
+                  Icon(Icons.people_alt_rounded, color: color, size: 16),
+                  const SizedBox(width: 4, height: 4),
+                  Text(
+                    '$count',
+                    style: _theme.resolvedBodyStyle.copyWith(fontSize: 12),
+                  ),
+                ],
+              ],
             ),
           ),
-      ],
+        ),
+      ),
     );
   }
 
@@ -2127,6 +2499,7 @@ class _GridTile extends StatelessWidget {
     required this.offStyle,
     this.track,
     this.micOff = false,
+    this.onHold = false,
     this.action,
   });
 
@@ -2135,6 +2508,9 @@ class _GridTile extends StatelessWidget {
   final _CameraOffStyle offStyle;
   final VideoTrack? track;
   final bool micOff;
+
+  /// This participant put the call on hold.
+  final bool onHold;
 
   /// Small button in the top-right corner (e.g. flip camera).
   final Widget? action;
@@ -2202,9 +2578,11 @@ class _GridTile extends StatelessWidget {
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: <Widget>[
-                          if (micOff) ...<Widget>[
+                          if (onHold || micOff) ...<Widget>[
                             Icon(
-                              Icons.mic_off_rounded,
+                              onHold
+                                  ? Icons.pause_rounded
+                                  : Icons.mic_off_rounded,
                               size: 13,
                               color: theme.onSurfaceColor,
                             ),
@@ -2212,7 +2590,9 @@ class _GridTile extends StatelessWidget {
                           ],
                           Flexible(
                             child: Text(
-                              label,
+                              onHold
+                                  ? '$label · ${IsometrikCallThemeScope.stringsOf(context).onHold}'
+                                  : label,
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: theme.resolvedTileNameStyle.copyWith(
@@ -2649,17 +3029,24 @@ class _OverlayHandle {
   final VoidCallback deactivateEntry;
 }
 
+/// Call pages mounted per meeting. A count, not a set: with
+/// `pushReplacement` the new page mounts before the old one is disposed.
 class _IsometrikCallViewRegistry {
-  static final Set<String> _visibleMeetingIds = <String>{};
+  static final Map<String, int> _visible = <String, int>{};
 
   static void markVisible(String meetingId) =>
-      _visibleMeetingIds.add(meetingId);
+      _visible[meetingId] = (_visible[meetingId] ?? 0) + 1;
 
-  static void markHidden(String meetingId) =>
-      _visibleMeetingIds.remove(meetingId);
+  static void markHidden(String meetingId) {
+    final n = (_visible[meetingId] ?? 0) - 1;
+    if (n > 0) {
+      _visible[meetingId] = n;
+    } else {
+      _visible.remove(meetingId);
+    }
+  }
 
-  static bool isVisible(String meetingId) =>
-      _visibleMeetingIds.contains(meetingId);
+  static bool isVisible(String meetingId) => _visible.containsKey(meetingId);
 }
 
 class _MinimizedCallWindow extends StatefulWidget {

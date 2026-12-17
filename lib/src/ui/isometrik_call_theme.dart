@@ -284,6 +284,8 @@ class IsometrikCallStrings {
     this.stop = 'Stop',
     this.screenShareStartFailed = 'Could not start screen sharing.',
     this.resetZoom = 'Reset zoom',
+    this.showParticipants = 'Show participants',
+    this.hideParticipants = 'Hide participants',
     this.permissionsMissing =
         'Microphone or camera access is needed for this call.',
     this.retry = 'Retry',
@@ -317,6 +319,14 @@ class IsometrikCallStrings {
     this.audioRouteHeadphones = 'Headphones',
     this.audioRouteCar = 'Car audio',
     this.audioRouteAirPlay = 'AirPlay',
+    this.moreOptions = 'More options',
+    this.holdCall = 'Hold call',
+    this.resumeCall = 'Resume call',
+    this.stopSharing = 'Stop sharing',
+    this.callOnHold = 'Call on hold',
+    this.resume = 'Resume',
+    this.onHold = 'On hold',
+    this.peerPutYouOnHold = _defaultPeerPutYouOnHold,
   });
 
   final String calling;
@@ -357,6 +367,10 @@ class IsometrikCallStrings {
 
   /// Tooltip on the zoom chip shown while a shared screen is zoomed in.
   final String resetZoom;
+
+  /// Handle that shows / hides the participant strip under a shared screen.
+  final String showParticipants;
+  final String hideParticipants;
 
   /// Shown when the controller has no more specific message.
   final String permissionsMissing;
@@ -400,6 +414,24 @@ class IsometrikCallStrings {
   final String audioRouteCar;
   final String audioRouteAirPlay;
 
+  // More (⋯) menu and hold.
+  final String moreOptions;
+  final String holdCall;
+  final String resumeCall;
+  final String stopSharing;
+
+  /// Banner while this user has the call on hold.
+  final String callOnHold;
+
+  /// Button on that banner.
+  final String resume;
+
+  /// Label on the tile of a participant who put the call on hold.
+  final String onHold;
+
+  /// "Asha put you on hold" (1:1).
+  final String Function(String name) peerPutYouOnHold;
+
   static String _defaultVideoUpgradeRequest(String name) =>
       '$name wants to switch to video';
   static String _defaultJoined(String name) => '$name joined';
@@ -410,6 +442,8 @@ class IsometrikCallStrings {
   static String _defaultConnectedCount(int n) => '$n connected';
   static String _defaultSelectedCount(int n) => '$n selected';
   static String _defaultNoResults(String q) => 'No results for "$q"';
+  static String _defaultPeerPutYouOnHold(String name) =>
+      '$name put you on hold';
 }
 
 /// Makes an [IsometrikCallTheme] and [IsometrikCallStrings] available to the
