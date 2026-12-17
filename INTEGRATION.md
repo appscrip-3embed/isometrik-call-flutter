@@ -445,7 +445,8 @@ while the app is running; a backgrounded or killed app won't ring.
 
 ## 7.1 Screen sharing (audio + video calls)
 
-`IsometrikCallPage` shows a screen-share button once the call is connected
+`IsometrikCallPage` offers **Share screen** in the More (⋯) menu of the control
+bar, usable once the call is connected
 (hide it with `IsometrikCallPageConfig(showScreenShareButton: false)`).
 Custom UIs call `controller.toggleScreenShare()` / `setScreenShareEnabled(bool)`;
 both return a short message when the request fails (e.g. consent denied), else `null`.
@@ -478,6 +479,26 @@ starts the service, then publishes; the service stops when sharing or the call e
    running after the call ends only stops when the user taps the red status bar.
 
 Tapping share opens the system broadcast picker; LiveKit publishes once it starts.
+
+## 7.1.1 Hold call
+
+The More (⋯) menu also has **Hold call** once the call is connected (hide it
+with `IsometrikCallPageConfig(showHoldButton: false)`; with neither entry the
+⋯ button is not shown). On hold this user's microphone, camera and screen share
+pause and they hear nobody; the call page shows "Call on hold" with a
+**Resume** button. Resuming restores mute, camera and the screen share as they
+were. The others see "‹name› put you on hold" (1:1) or an "On hold" label on
+that person's tile (group).
+
+Custom UIs: `controller.isOnHold`, `canHold`, `setHold(bool)`, `toggleHold()`,
+`isRemoteOnHold`, `isParticipantOnHold(identity)`. While on hold, hide remote
+video yourself (the SDK pauses remote audio only; LiveKit's adaptive stream
+pauses video that is not on screen).
+
+Hold is signalled over a LiveKit data message (topic
+`IsometrikCallController.holdDataTopic`), so the other side needs this SDK
+version to show the hold banner; older apps just hear silence. Hold is
+in-app only: CallKit / the Android notification still show the call as active.
 
 ## 7.2 Audio output (speaker / AirPods / headset)
 

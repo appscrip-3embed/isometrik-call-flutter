@@ -182,3 +182,54 @@ class IsometrikParticipantGrid extends StatelessWidget {
     );
   }
 }
+
+/// A scrolling row (or column) of fixed-size participant tiles: the
+/// filmstrip under a shared screen, so people stay visible while someone
+/// presents.
+///
+/// [Axis.horizontal] lays the tiles out left to right at [tileSize];
+/// [Axis.vertical] stacks them top to bottom (landscape, beside the screen).
+/// More tiles than fit scroll along [axis].
+class IsometrikParticipantStrip extends StatelessWidget {
+  const IsometrikParticipantStrip({
+    super.key,
+    required this.tiles,
+    this.axis = Axis.horizontal,
+    this.tileSize = const Size(84, 112),
+    this.spacing = 6,
+  });
+
+  /// In display order.
+  final List<Widget> tiles;
+  final Axis axis;
+  final Size tileSize;
+  final double spacing;
+
+  /// Extent of the strip across [axis]: its height when horizontal, its
+  /// width when vertical.
+  double get crossExtent =>
+      axis == Axis.horizontal ? tileSize.height : tileSize.width;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      height: axis == Axis.horizontal ? tileSize.height : null,
+      width: axis == Axis.vertical ? tileSize.width : null,
+      // Centred while every tile fits; scrolls from the start once they don't.
+      child: Center(
+        child: ListView.separated(
+          scrollDirection: axis,
+          shrinkWrap: true,
+          padding: EdgeInsets.zero,
+          itemCount: tiles.length,
+          separatorBuilder: (BuildContext context, int i) => SizedBox(
+            width: axis == Axis.horizontal ? spacing : null,
+            height: axis == Axis.vertical ? spacing : null,
+          ),
+          itemBuilder: (BuildContext context, int i) =>
+              SizedBox.fromSize(size: tileSize, child: tiles[i]),
+        ),
+      ),
+    );
+  }
+}

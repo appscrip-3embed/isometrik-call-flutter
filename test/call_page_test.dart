@@ -88,6 +88,150 @@ void main() {
     await tester.pump(const Duration(seconds: 1));
   }
 
+  Future<(IsometrikCallController, GlobalKey<NavigatorState>)> pumpCallRoute(
+    WidgetTester tester, {
+    required String peerName,
+  }) async {
+    tester.view.physicalSize = const Size(1170, 2532);
+    tester.view.devicePixelRatio = 3;
+    addTearDown(tester.view.reset);
+    final controller = IsometrikCallController(
+      sdk: sdk,
+      meetingId: 'route-${peerName.hashCode}',
+      peerName: peerName,
+      isOutgoing: true,
+    );
+    final nav = GlobalKey<NavigatorState>();
+    await tester.pumpWidget(
+      MaterialApp(
+        navigatorKey: nav,
+        home: const Scaffold(body: Text('Home')),
+      ),
+    );
+    unawaited(
+      IsometrikCallPage.show(nav.currentContext!, controller: controller),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.byType(IsometrikCallPage), findsOneWidget);
+    return (controller, nav);
+  }
+
+  Future<void> settle(WidgetTester tester) async {
+    for (var i = 0; i < 10; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+  }
+
+  final floatingWindow = find.byWidgetPredicate(
+    (w) => w.runtimeType.toString() == '_MinimizedCallWindow',
+  );
+
+  Widget chatPage() => const Scaffold(body: Center(child: Text('Chat')));
+
+  testWidgets(
+    'chat opened over a live call: call moves to floating window',
+    (tester) async {
+      final (c, nav) = await pumpCallRoute(tester, peerName: 'Dana');
+      unawaited(
+        nav.currentState!.push(
+          MaterialPageRoute<void>(builder: (_) => chatPage()),
+        ),
+      );
+      await settle(tester);
+
+      expect(find.text('Chat'), findsOneWidget);
+      expect(c.isMinimized, isTrue);
+      // The hidden call route is gone; the floating window took over.
+      expect(find.byType(IsometrikCallPage), findsNothing);
+      expect(floatingWindow, findsOneWidget);
+
+      // Tapping the window brings the call back over the chat.
+      await tester.tap(floatingWindow);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.byType(IsometrikCallPage), findsOneWidget);
+      expect(c.isMinimized, isFalse);
+      expect(tester.takeException(), isNull);
+      await finish(tester, c);
+    },
+    variant: desktop,
+  );
+
+  testWidgets(
+    'app navigation removes the call page: floating window shows',
+    (tester) async {
+      final (c, nav) = await pumpCallRoute(tester, peerName: 'Eli');
+      unawaited(
+        nav.currentState!.pushAndRemoveUntil(
+          MaterialPageRoute<void>(builder: (_) => chatPage()),
+          (_) => false,
+        ),
+      );
+      await settle(tester);
+
+      expect(find.text('Chat'), findsOneWidget);
+      expect(find.byType(IsometrikCallPage), findsNothing);
+      expect(c.isMinimized, isTrue);
+      expect(floatingWindow, findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await finish(tester, c);
+    },
+    variant: desktop,
+  );
+
+  testWidgets('sheets over the call page do not minimize it', (tester) async {
+    final (c, nav) = await pumpCallRoute(tester, peerName: 'Fay');
+    unawaited(
+      showModalBottomSheet<void>(
+        context: nav.currentContext!,
+        builder: (_) => const SizedBox(height: 200, child: Text('Sheet')),
+      ),
+    );
+    await settle(tester);
+    expect(find.text('Sheet'), findsOneWidget);
+    expect(c.isMinimized, isFalse);
+    expect(find.byType(IsometrikCallPage), findsOneWidget);
+    expect(floatingWindow, findsNothing);
+    await finish(tester, c);
+  }, variant: desktop);
+
+  testWidgets('minimizeWhenHidden: false keeps the old behaviour', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1170, 2532);
+    tester.view.devicePixelRatio = 3;
+    addTearDown(tester.view.reset);
+    final c = IsometrikCallController(
+      sdk: sdk,
+      meetingId: 'route-off',
+      peerName: 'Gus',
+      isOutgoing: true,
+    );
+    final nav = GlobalKey<NavigatorState>();
+    await tester.pumpWidget(
+      MaterialApp(navigatorKey: nav, home: const Text('Home')),
+    );
+    unawaited(
+      IsometrikCallPage.show(
+        nav.currentContext!,
+        controller: c,
+        config: const IsometrikCallPageConfig(minimizeWhenHidden: false),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    unawaited(
+      nav.currentState!.push(
+        MaterialPageRoute<void>(builder: (_) => chatPage()),
+      ),
+    );
+    await settle(tester);
+    expect(c.isMinimized, isFalse);
+    expect(floatingWindow, findsNothing);
+    await finish(tester, c);
+  }, variant: desktop);
+
   testWidgets('outgoing 1:1 voice call: name, status and controls', (
     tester,
   ) async {
@@ -193,6 +337,12 @@ void main() {
     await tester.pump(const Duration(milliseconds: 400));
     expect(find.text('Pixel Buds'), findsWidgets);
     expect(find.text('Speaker'), findsWidgets);
+    // Picking Speaker moves the call off the headset.
+    await tester.tap(find.text('Speaker').last);
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(c.isSpeaker, isTrue);
+    expect(c.selectedAudioRoute?.id, 'speaker');
+    expect(platform.calls, contains('route:speaker'));
     expect(tester.takeException(), isNull);
     await finish(tester, c);
   }, variant: desktop);
