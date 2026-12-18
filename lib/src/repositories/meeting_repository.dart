@@ -49,6 +49,96 @@ class IsometrikMeetingRepository {
     );
   }
 
+  /// `POST /meetings/v2/meeting` — v2 ("public") meeting, used for group
+  /// calls by both SDKs. Same body as [createMeeting].
+  Future<IsometrikResult<IsometrikMeeting>> createPublicMeeting({
+    required IsometrikCreateMeetingRequest body,
+    void Function(IsometrikMeeting meeting)? onLateSuccess,
+  }) {
+    return _client.sendJson<IsometrikMeeting>(
+      const IsometrikEndpoint(
+        path: IsometrikApiPaths.createPublicMeeting,
+        method: IsometrikHttpMethod.post,
+      ),
+      body: body.toJson(),
+      decode: IsometrikMeeting.fromJson,
+      onLateSuccess: onLateSuccess,
+    );
+  }
+
+  /// `POST /meetings/v2/join` — become a member of a v2 meeting. The server
+  /// answers 400 when the user already is one.
+  Future<IsometrikResult<IsometrikMeetingAck>> joinPublicMeeting({
+    required String meetingId,
+  }) {
+    return _client.sendJson<IsometrikMeetingAck>(
+      const IsometrikEndpoint(
+        path: IsometrikApiPaths.joinPublicMeeting,
+        method: IsometrikHttpMethod.post,
+      ),
+      body: <String, dynamic>{'meetingId': meetingId},
+      decode: IsometrikMeetingAck.fromJson,
+    );
+  }
+
+  /// `POST /meetings/v2/publish/start` — returns the meeting with `rtcToken`.
+  Future<IsometrikResult<IsometrikMeeting>> startPublicPublishing({
+    required String meetingId,
+    required String deviceId,
+  }) {
+    return _client.sendJson<IsometrikMeeting>(
+      const IsometrikEndpoint(
+        path: IsometrikApiPaths.startPublicPublishing,
+        method: IsometrikHttpMethod.post,
+      ),
+      body: IsometrikStartPublishingRequest(
+        meetingId: meetingId,
+        deviceId: deviceId,
+      ).toJson(),
+      decode: IsometrikMeeting.fromJson,
+    );
+  }
+
+  /// `POST /meetings/v1/publish/stop` — stop publishing but stay a member,
+  /// so the user can rejoin (e.g. a scheduled call).
+  Future<IsometrikResult<Null>> stopPublishing({required String meetingId}) =>
+      _ack(IsometrikApiPaths.stopPublishing, meetingId);
+
+  /// `POST /meetings/v2/publish/stop` — [stopPublishing] for v2 meetings.
+  Future<IsometrikResult<Null>> stopPublicPublishing({
+    required String meetingId,
+  }) => _ack(IsometrikApiPaths.stopPublicPublishing, meetingId);
+
+  /// `DELETE /meetings/v2/leave` — [leaveMeeting] for v2 meetings.
+  Future<IsometrikResult<Null>> leavePublicMeeting({
+    required String meetingId,
+  }) async {
+    final r = await _client.sendJson<IsometrikMeetingAck>(
+      IsometrikEndpoint(
+        path: IsometrikApiPaths.leavePublicMeeting,
+        method: IsometrikHttpMethod.delete,
+        query: <String, String>{'meetingId': meetingId},
+      ),
+      decode: IsometrikMeetingAck.fromJson,
+    );
+    return r.when(
+      success: (_) => const IsometrikSuccess<Null>(null),
+      failure: IsometrikFailure.new,
+    );
+  }
+
+  Future<IsometrikResult<Null>> _ack(String path, String meetingId) async {
+    final r = await _client.sendJson<IsometrikMeetingAck>(
+      IsometrikEndpoint(path: path, method: IsometrikHttpMethod.post),
+      body: <String, dynamic>{'meetingId': meetingId},
+      decode: IsometrikMeetingAck.fromJson,
+    );
+    return r.when(
+      success: (_) => const IsometrikSuccess<Null>(null),
+      failure: IsometrikFailure.new,
+    );
+  }
+
   Future<IsometrikResult<IsometrikMeeting>> rejectCall({
     required String meetingId,
     required String deviceId,

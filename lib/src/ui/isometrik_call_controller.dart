@@ -114,6 +114,7 @@ class IsometrikCallController extends ChangeNotifier {
     this.preflightPermissionsOnInit = false,
     this.isGroupCall = false,
     this.members = const <IsometrikCallMember>[],
+    this.publishingAlreadyStarted = false,
     IsometrikCallStatus initialStatus = IsometrikCallStatus.calling,
   }) : _status = initialStatus,
        _startedAt = DateTime.now(),
@@ -167,6 +168,11 @@ class IsometrikCallController extends ChangeNotifier {
   }
 
   final bool preflightPermissionsOnInit;
+
+  /// Publishing was already authorized (v2 join / group create, or the host
+  /// backend called publish/start for the token): connecting skips the SDK's
+  /// `startPublishing` request.
+  final bool publishingAlreadyStarted;
   bool get shouldBlurIncomingCallByDefault => !isOutgoing && sdk.blurIncomingUi;
 
   /// RTC token for LiveKit — set on creation (outgoing) or after accept API (incoming).
@@ -599,6 +605,9 @@ class IsometrikCallController extends ChangeNotifier {
 
   /// The server already ended the meeting: nothing to leave.
   bool _skipLeave = false;
+
+  /// [endCall] `keepMembership`: stop publishing instead of leaving.
+  bool _keepMembership = false;
   IsometrikCallTone? _toneOnEnd;
   Future<void>? _cleanupFuture;
   bool _toneActive = false;
@@ -784,6 +793,8 @@ class IsometrikCallController extends ChangeNotifier {
     // Incoming-accepted: immediately start connecting media.
     if (_status == IsometrikCallStatus.connecting) {
       _connectAndPublish();
+    } else if (isOutgoing && preconnectWhileRinging) {
+      _preconnectOutgoing();
     }
 
     // iOS / incoming: CallKit may activate AVAudioSession before our EventChannel
@@ -792,6 +803,24 @@ class IsometrikCallController extends ChangeNotifier {
     if (defaultTargetPlatform == TargetPlatform.iOS && !isOutgoing) {
       unawaited(_iosAudioRecoveryWhenCallKitSessionReady());
     }
+  }
+
+  /// Warm up the LiveKit connection while an outgoing call rings (the web
+  /// SDK pre-connects too), so media is up sooner once it is answered.
+  @visibleForTesting
+  static bool preconnectWhileRinging = true;
+
+  void _preconnectOutgoing() {
+    final token = rtcToken;
+    final url = sdk.configuration?.streamingUrl;
+    if (token == null || token.isEmpty || url == null || url.isEmpty) return;
+    unawaited(() async {
+      try {
+        await _liveKit.prepare(url: url, token: token);
+      } catch (e) {
+        IsometrikLog.w(_tag, '[$meetingId] LiveKit prepare failed', e);
+      }
+    }());
   }
 
   void _onMqttEvent(IsometrikRoutedMeetingEvent e) {
@@ -1082,7 +1111,25 @@ class IsometrikCallController extends ChangeNotifier {
     // Leave before anything async: it marks the meeting as ended in the SDK,
     // so the native `callEnded` echo sends no second leave / reject.
     Future<void>? leave;
-    if (!_skipLeave) {
+    if (!_skipLeave && _keepMembership) {
+      // Still a member: the user can rejoin (scheduled calls).
+      leave = sdk
+          .stopPublishing(meetingId: meetingId)
+          .then<void>(
+            (r) {
+              if (r case IsometrikFailure(:final error)) {
+                IsometrikLog.w(
+                  _tag,
+                  '[$meetingId] stop publishing failed',
+                  error,
+                );
+              }
+            },
+            onError: (Object e) {
+              IsometrikLog.w(_tag, '[$meetingId] stop publishing failed', e);
+            },
+          );
+    } else if (!_skipLeave) {
       leave = sdk.leaveMeetingOnce(meetingId).catchError((Object e) {
         IsometrikLog.w(_tag, '[$meetingId] leave failed', e);
       });
@@ -1270,6 +1317,7 @@ class IsometrikCallController extends ChangeNotifier {
           fastPublishCamera: hasVideo,
         );
         _bindRoomListener(room);
+        _attachPublicSignalChannel(room);
         // CallKit can mark the call muted before tracks exist — default mic on for UX.
         _muted = false;
         notifyListeners();
@@ -1287,10 +1335,12 @@ class IsometrikCallController extends ChangeNotifier {
     }
     if (_status == IsometrikCallStatus.ended) return;
 
-    try {
-      await sdk.startPublishing(meetingId: meetingId);
-    } catch (e) {
-      IsometrikLog.w(_tag, '[$meetingId] startPublishing failed', e);
+    if (!publishingAlreadyStarted) {
+      try {
+        await sdk.startPublishing(meetingId: meetingId);
+      } catch (e) {
+        IsometrikLog.w(_tag, '[$meetingId] startPublishing failed', e);
+      }
     }
 
     if (defaultTargetPlatform == TargetPlatform.iOS &&
@@ -1892,11 +1942,16 @@ class IsometrikCallController extends ChangeNotifier {
 
   /// Hang up: leave the meeting, disconnect media, end the system call UI.
   /// Completes when teardown is done.
-  Future<void> endCall() async {
+  ///
+  /// [keepMembership]: only stop publishing (`/publish/stop`), so the user
+  /// stays a member and can rejoin within the booked window (scheduled
+  /// calls). Same as the web SDK's `leaveCall({ keepMembership: true })`.
+  Future<void> endCall({bool keepMembership = false}) async {
     if (_status == IsometrikCallStatus.ended) {
       await _cleanupFuture;
       return;
     }
+    _keepMembership = keepMembership;
     _endWith(_defaultEndReason());
     await _cleanupFuture;
   }
@@ -2205,7 +2260,27 @@ class IsometrikCallController extends ChangeNotifier {
     }
   }
 
+  /// Lets the SDK send v2-meeting call signals over this room.
+  void _attachPublicSignalChannel(Room room) {
+    sdk.attachPublicSignalChannel(meetingId, (payload) async {
+      final local = room.localParticipant;
+      if (local == null) throw StateError('No local participant');
+      await local.publishData(
+        payload,
+        reliable: true,
+        topic: IsometrikCallSdk.publicCallControlTopic,
+      );
+    });
+  }
+
   void _onDataReceived(DataReceivedEvent e) {
+    if (e.topic == IsometrikCallSdk.publicCallControlTopic) {
+      sdk.handlePublicSignal(
+        e.data,
+        participantIdentity: e.participant?.identity,
+      );
+      return;
+    }
     if (e.topic != holdDataTopic) return;
     final identity = e.participant?.identity;
     if (identity == null) return;
@@ -2518,6 +2593,7 @@ class IsometrikCallController extends ChangeNotifier {
 
   /// Single teardown path for LiveKit media + screen-share resources.
   Future<void> _disconnectMedia() async {
+    sdk.detachPublicSignalChannel(meetingId);
     final listener = _roomListener;
     _roomListener = null;
     _boundRoom = null;

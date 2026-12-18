@@ -28,6 +28,41 @@ class IsometrikAuthRepository {
     );
   }
 
+  /// `POST /chat/user` — register a new user (app credentials, no token).
+  Future<IsometrikResult<IsometrikDirectoryUser>> createUser(
+    IsometrikCreateUserRequest request,
+  ) {
+    return _client.sendJson<IsometrikDirectoryUser>(
+      const IsometrikEndpoint(
+        path: IsometrikApiPaths.createUser,
+        method: IsometrikHttpMethod.post,
+      ),
+      body: request.toJson(),
+      decode: IsometrikDirectoryUser.fromJson,
+      useMeetingHeaders: false,
+    );
+  }
+
+  /// `GET /chat/user/presignedurl/create` — upload URL for a profile image.
+  /// [mediaExtension]: `jpg`, `png`, `gif` or `webp`.
+  Future<IsometrikResult<IsometrikPresignedUpload>> getUserProfileUploadUrl({
+    required String userIdentifier,
+    required String mediaExtension,
+  }) {
+    return _client.sendJson<IsometrikPresignedUpload>(
+      IsometrikEndpoint(
+        path: IsometrikApiPaths.createUserPresignedUrl,
+        method: IsometrikHttpMethod.get,
+        query: <String, String>{
+          'userIdentifier': userIdentifier,
+          'mediaExtension': mediaExtension,
+        },
+      ),
+      decode: IsometrikPresignedUpload.fromJson,
+      useMeetingHeaders: false,
+    );
+  }
+
   Future<IsometrikResult<List<IsometrikDirectoryUser>>> fetchUsers({
     required String searchTag,
     int skip = 0,

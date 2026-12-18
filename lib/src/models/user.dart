@@ -99,6 +99,25 @@ class IsometrikCallMember {
   };
 }
 
+/// `GET /chat/user/presignedurl/create`: where to PUT the image
+/// ([presignedUrl]) and its public address once uploaded ([mediaUrl]).
+class IsometrikPresignedUpload {
+  const IsometrikPresignedUpload({
+    required this.presignedUrl,
+    required this.mediaUrl,
+  });
+
+  factory IsometrikPresignedUpload.fromJson(Map<String, dynamic> json) {
+    return IsometrikPresignedUpload(
+      presignedUrl: jsonString(json['presignedUrl']) ?? '',
+      mediaUrl: jsonString(json['mediaUrl']) ?? '',
+    );
+  }
+
+  final String presignedUrl;
+  final String mediaUrl;
+}
+
 /// Auth response — mirrors `ISMCallAuth`.
 class IsometrikAuthSession {
   const IsometrikAuthSession({

@@ -159,6 +159,47 @@ class IsometrikHttpClient {
     return IsometrikFailure(error);
   }
 
+  /// PUTs raw [bytes] to a presigned upload [url] (HTTPS only; no
+  /// Isometrik headers are sent there).
+  Future<IsometrikResult<Null>> putBinary(
+    String url,
+    List<int> bytes, {
+    String? contentType,
+  }) async {
+    final Uri uri;
+    try {
+      uri = Uri.parse(url);
+    } catch (_) {
+      return const IsometrikFailure(
+        IsometrikServerMessageError('Presigned upload URL is invalid.'),
+      );
+    }
+    if (uri.scheme != 'https') {
+      return const IsometrikFailure(
+        IsometrikServerMessageError('Presigned upload URL must use HTTPS.'),
+      );
+    }
+    _log('--> PUT ${uri.replace(query: '')} (${bytes.length} bytes)');
+    try {
+      final response = await _client
+          .put(
+            uri,
+            headers: <String, String>{'Content-Type': ?contentType},
+            body: bytes,
+          )
+          .timeout(timeout);
+      _log('<-- ${response.statusCode} (upload)');
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        return IsometrikFailure(IsometrikHttpError(response.statusCode));
+      }
+      return const IsometrikSuccess<Null>(null);
+    } on TimeoutException {
+      return const IsometrikFailure(IsometrikNetworkError('Upload timed out'));
+    } catch (e) {
+      return IsometrikFailure(IsometrikNetworkError(e.toString()));
+    }
+  }
+
   Future<http.Response> _send(
     IsometrikHttpMethod method,
     Uri uri,
