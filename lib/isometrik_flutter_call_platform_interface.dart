@@ -135,6 +135,12 @@ abstract class IsometrikFlutterCallPlatform extends PlatformInterface {
     throw UnimplementedError('canMakeOutgoingCall() has not been implemented.');
   }
 
+  /// Android: `Settings.Secure.ANDROID_ID`, or null when the platform has none.
+  /// Other platforms return null.
+  Future<String?> getAndroidId() {
+    throw UnimplementedError('getAndroidId() has not been implemented.');
+  }
+
   /// Mirrors `startTheCall()` — report outgoing connected (`reportOutgoingCall connectedAt`).
   Future<void> reportOutgoingCallConnected() {
     throw UnimplementedError(
