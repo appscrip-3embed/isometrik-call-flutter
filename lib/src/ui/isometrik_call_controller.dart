@@ -710,11 +710,22 @@ class IsometrikCallController extends ChangeNotifier {
   bool _addedParticipants = false;
   bool get hasAddedParticipants => _addedParticipants;
 
-  /// More than two people: a group call, a 1:1 that had people added, or a
-  /// room with several remotes.
+  /// Someone else on this call added people (they rang, declined or joined).
+  /// Stays set, so the call stays a group call after they leave again.
+  bool _othersInvited = false;
+
+  void _markOthersInvited() {
+    if (_othersInvited) return;
+    _othersInvited = true;
+    IsometrikLog.d(_tag, '[$meetingId] people were added to this call');
+  }
+
+  /// More than two people: a group call, a 1:1 that had people added (here
+  /// or by someone else on it), or a room with several remotes.
   bool get isMultiParty =>
       isGroupCall ||
       _addedParticipants ||
+      _othersInvited ||
       (_liveKit.currentRoom?.remoteParticipants.length ?? 0) > 1;
 
   /// Signed-in user id (to leave yourself out of participant lists).
@@ -829,7 +840,14 @@ class IsometrikCallController extends ChangeNotifier {
 
     switch (e) {
       case IsometrikRoutedCallRinging():
-        _setStatus(IsometrikCallStatus.ringing);
+        if (_status == IsometrikCallStatus.calling) {
+          _setStatus(IsometrikCallStatus.ringing);
+        } else if (_status == IsometrikCallStatus.connected ||
+            _status == IsometrikCallStatus.connecting) {
+          // Someone added to this live call is ringing. The call keeps its
+          // timer; everyone on it learns the call grew.
+          _onInviteeRinging(e.meeting);
+        }
       case IsometrikRoutedRemotePublishingStarted():
         // Remote user published — our turn to connect & publish.
         _connectAndPublish();
@@ -906,6 +924,10 @@ class IsometrikCallController extends ChangeNotifier {
     final who = _nameFromMeeting(meeting);
     final whoId = meeting.userId ?? meeting.senderId;
     if (action == IsometrikMeetingAction.joinRequestReject) {
+      // On a live call the one declining can only be someone added later
+      // (the other person already answered), even if this side never heard
+      // them ring.
+      if (_connectedAt != null && !isMultiParty) _markOthersInvited();
       if (isMultiParty) {
         // One invitee declined; everyone else stays on the call.
         _notice(
@@ -940,6 +962,28 @@ class IsometrikCallController extends ChangeNotifier {
     IsometrikLog.d(_tag, '[$meetingId] participant left, call continues');
     _scheduleMembersRefetch();
     notifyListeners();
+  }
+
+  /// A "ringing" report on a live call: from someone added to it (by anyone
+  /// on the call), unless it is a late report from a person already here.
+  void _onInviteeRinging(IsometrikMeeting meeting) {
+    final sender = (meeting.senderId ?? meeting.userId)?.trim() ?? '';
+    if (sender.isNotEmpty && _isInRoom(sender)) return;
+    _markOthersInvited();
+    _scheduleMembersRefetch();
+    notifyListeners();
+  }
+
+  /// [userId] is a remote participant of the media room.
+  bool _isInRoom(String userId) {
+    final remotes =
+        (_boundRoom ?? _liveKit.currentRoom)?.remoteParticipants.values;
+    if (remotes == null) return false;
+    for (final p in remotes) {
+      final identity = p.identity.trim();
+      if (identity == userId || identity.contains(userId)) return true;
+    }
+    return false;
   }
 
   static String? _nameFromMeeting(IsometrikMeeting m) {
@@ -1324,7 +1368,8 @@ class IsometrikCallController extends ChangeNotifier {
         await _syncLocalMediaState();
         await _syncLocalAudioState(syncNativeMute: true);
         unawaited(refreshAudioRoutes());
-        if (isGroupCall) unawaited(fetchMeetingMembers());
+        // Also a 1:1 this user was added to: the room already holds both.
+        if (isMultiParty) unawaited(fetchMeetingMembers());
         if (defaultTargetPlatform == TargetPlatform.iOS) {
           // Video: one hard reset before handoff. Audio: no interruption cycle (causes glitch loop).
           await _iosRefreshNativeVoipAudio(hardReset: hasVideo);
@@ -2557,6 +2602,8 @@ class IsometrikCallController extends ChangeNotifier {
         _disarmPeerWatchdog();
         // Someone who joins late learns that this user is on hold.
         if (_onHold) unawaited(_publishHoldState());
+        // A third person: this stays a group call after they leave.
+        if (room.remoteParticipants.length > 1) _markOthersInvited();
         if (isMultiParty) {
           _notice(
             IsometrikCallNotice(

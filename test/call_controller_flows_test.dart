@@ -173,6 +173,74 @@ void main() {
     c.dispose();
   });
 
+  group('someone else adds people to a live 1:1 call', () {
+    Uint8List ringing(String mid, String from) => _mqtt(<String, dynamic>{
+      'action': 'messagePublished',
+      'meetingId': mid,
+      'senderId': from,
+      'body': 'callRinging',
+    });
+
+    test('the timer stays; the call becomes a group call', () async {
+      sdk.meetingRouterContext
+        ..callDetailsMeetingId = 'added-1'
+        ..uiMeetingId = 'added-1';
+      server.reply = (req) => http.Response('{}', 200);
+      final c = call('added-1', outgoing: false)..debugMarkConnected();
+      expect(c.isMultiParty, isFalse);
+
+      sdk.mqtt.handlePayload(ringing('added-1', 'cara'));
+      await _settle();
+      expect(c.status, IsometrikCallStatus.connected);
+      expect(c.statusText, isNot('Ringing…'));
+      expect(c.isMultiParty, isTrue);
+
+      // The member list is loaded so the new invitee shows up.
+      await Future<void>.delayed(const Duration(seconds: 1));
+      expect(server.count('/meetings/v1/members'), greaterThan(0));
+
+      // Cara declining no longer ends this call.
+      sdk.mqtt.handlePayload(
+        _mqtt(<String, dynamic>{
+          'action': 'joinRequestReject',
+          'meetingId': 'added-1',
+          'userId': 'cara',
+        }),
+      );
+      await _settle();
+      expect(c.status, IsometrikCallStatus.connected);
+      c.dispose();
+    });
+
+    test('an invitee declining unheard keeps the call', () async {
+      sdk.meetingRouterContext
+        ..callDetailsMeetingId = 'added-2'
+        ..uiMeetingId = 'added-2';
+      final c = call('added-2', outgoing: false)..debugMarkConnected();
+      sdk.mqtt.handlePayload(
+        _mqtt(<String, dynamic>{
+          'action': 'joinRequestReject',
+          'meetingId': 'added-2',
+          'userId': 'cara',
+        }),
+      );
+      await _settle();
+      expect(c.status, IsometrikCallStatus.connected);
+      expect(c.isMultiParty, isTrue);
+      c.dispose();
+    });
+
+    test('an outgoing call still goes calling → ringing', () async {
+      sdk.meetingRouterContext.uiMeetingId = 'ring-1';
+      final c = call('ring-1');
+      sdk.mqtt.handlePayload(ringing('ring-1', 'ana'));
+      await _settle();
+      expect(c.status, IsometrikCallStatus.ringing);
+      expect(c.isMultiParty, isFalse);
+      c.dispose();
+    });
+  });
+
   group('connection health', () {
     setUp(
       () => IsometrikCallController.peerLostTimeout = const Duration(
