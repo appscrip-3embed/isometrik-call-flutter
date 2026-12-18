@@ -8,6 +8,7 @@ import 'package:permission_handler/permission_handler.dart';
 import '../api/isometrik_api_error.dart';
 import '../api/isometrik_http_client.dart';
 import '../configuration/isometrik_call_configuration.dart';
+import '../models/json_parsing.dart';
 import '../models/models.dart';
 import '../platform/isometrik_flutter_call_facade.dart';
 import '../repositories/auth_repository.dart';
@@ -251,6 +252,15 @@ class IsometrikCallSdk {
   /// the member list, so group-ness is remembered from create / ring / accept.
   final Set<String> _groupMeetingIds = <String>{};
 
+  /// v2 ("public") meetings: created or joined through `/meetings/v2/*`.
+  /// Stop / leave / signalling go through the v2 routes for these.
+  final Set<String> _publicMeetingIds = <String>{};
+
+  /// LiveKit data senders for public meetings, set by the
+  /// [IsometrikCallController] whose room is connected.
+  final Map<String, Future<void> Function(List<int> payload)>
+  _publicSignalChannels = <String, Future<void> Function(List<int>)>{};
+
   /// When each incoming call started ringing (for [callLog] entries).
   final Map<String, DateTime> _incomingRingStartedAt = <String, DateTime>{};
 
@@ -259,6 +269,31 @@ class IsometrikCallSdk {
 
   final StreamController<IsometrikCallLogEntry> _callLogController =
       StreamController<IsometrikCallLogEntry>.broadcast();
+
+  final StreamController<IsometrikApiError> _sessionExpiredController =
+      StreamController<IsometrikApiError>.broadcast();
+  bool _sessionExpiredNotified = false;
+
+  /// Fires once per session when a request made with the user's token
+  /// returns 401 (the token expired or was revoked). Log the user in again
+  /// and call [updateUserSession]; that re-arms it. Same as the web SDK's
+  /// `sessionExpired` event.
+  Stream<IsometrikApiError> get sessionExpired =>
+      _sessionExpiredController.stream;
+
+  /// Test hook: behave as if a request with the user's token returned 401.
+  @visibleForTesting
+  void debugReportUnauthorized(IsometrikApiError error) =>
+      _onUnauthorized(error);
+
+  void _onUnauthorized(IsometrikApiError error) {
+    if (_sessionExpiredNotified || !session.hasSession) return;
+    _sessionExpiredNotified = true;
+    IsometrikLog.w(_tag, 'session expired (401)', error);
+    if (!_sessionExpiredController.isClosed) {
+      _sessionExpiredController.add(error);
+    }
+  }
 
   /// One entry per finished call — outgoing and incoming, answered or not
   /// (missed, declined, cancelled, no answer, answered elsewhere). Persist
@@ -721,6 +756,15 @@ class IsometrikCallSdk {
   set debugMeetingRepository(IsometrikMeetingRepository? repository) =>
       _meetings = repository;
 
+  /// Test hook: use [client] for all REST (meetings, auth, uploads) without
+  /// [initialize].
+  @visibleForTesting
+  set debugHttpClient(IsometrikHttpClient client) {
+    _http = client;
+    _meetings = IsometrikMeetingRepository(client);
+    _auth = IsometrikAuthRepository(client);
+  }
+
   /// Auth / user search (Swift `fetchUsers` + `authenticate`).
   IsometrikAuthRepository get auth {
     final a = _auth;
@@ -760,6 +804,7 @@ class IsometrikCallSdk {
       debugLog: apiDebugLog,
       debugLogFullSecrets: apiDebugLogIncludeSecrets,
       timeout: configuration.httpTimeout,
+      onUnauthorized: _onUnauthorized,
     );
     _meetings = IsometrikMeetingRepository(_http!);
     _auth = IsometrikAuthRepository(_http!);
@@ -829,6 +874,7 @@ class IsometrikCallSdk {
     required String userToken,
   }) async {
     session.updateSession(userId: userId, userToken: userToken);
+    _sessionExpiredNotified = false;
     meetingRouterContext.currentUserId = userId;
     await _invokeNativeBridgeIgnoringMissingPlugin(
       () => native.updateUserSession(userId: userId, userToken: userToken),
@@ -896,6 +942,78 @@ class IsometrikCallSdk {
         return IsometrikSuccess(data);
       case IsometrikFailure(:final error):
         return IsometrikFailure(error);
+    }
+  }
+
+  /// Register a new user (`POST /chat/user`). Upload the profile image
+  /// first with [uploadUserProfileImage] and pass its URL in [request].
+  Future<IsometrikResult<IsometrikDirectoryUser>> createUser(
+    IsometrikCreateUserRequest request,
+  ) => auth.createUser(request);
+
+  static const int _profileImageMaxBytes = 10 * 1024 * 1024;
+  static const Map<String, String> _profileImageExtensions = <String, String>{
+    'image/jpeg': 'jpg',
+    'image/jpg': 'jpg',
+    'image/png': 'png',
+    'image/gif': 'gif',
+    'image/webp': 'webp',
+  };
+
+  /// Uploads a profile image through a presigned URL and returns its public
+  /// URL (for [IsometrikCreateUserRequest.userProfileImageUrl]).
+  ///
+  /// [mimeType]: `image/jpeg`, `image/png`, `image/gif` or `image/webp`;
+  /// at most 10 MB. Same rules as the web SDK.
+  Future<IsometrikResult<String>> uploadUserProfileImage({
+    required List<int> bytes,
+    required String mimeType,
+    required String userIdentifier,
+  }) async {
+    final type = mimeType.trim().toLowerCase();
+    final extension = _profileImageExtensions[type];
+    if (extension == null) {
+      return const IsometrikFailure(
+        IsometrikServerMessageError(
+          'Profile image must be a JPG, PNG, GIF, or WebP file.',
+        ),
+      );
+    }
+    if (bytes.isEmpty || bytes.length > _profileImageMaxBytes) {
+      return const IsometrikFailure(
+        IsometrikServerMessageError(
+          'Profile image must be non-empty and no larger than 10 MB.',
+        ),
+      );
+    }
+    final http = _http;
+    if (http == null) {
+      return const IsometrikFailure(IsometrikInvalidResponse());
+    }
+    final upload = await auth.getUserProfileUploadUrl(
+      userIdentifier: userIdentifier.trim(),
+      mediaExtension: extension,
+    );
+    switch (upload) {
+      case IsometrikFailure(:final error):
+        return IsometrikFailure(error);
+      case IsometrikSuccess(:final data):
+        if (data.presignedUrl.isEmpty || data.mediaUrl.isEmpty) {
+          return const IsometrikFailure(
+            IsometrikServerMessageError(
+              'Isometrik did not return profile image upload URLs.',
+            ),
+          );
+        }
+        final put = await http.putBinary(
+          data.presignedUrl,
+          bytes,
+          contentType: type == 'image/jpg' ? 'image/jpeg' : type,
+        );
+        return switch (put) {
+          IsometrikFailure(:final error) => IsometrikFailure(error),
+          IsometrikSuccess() => IsometrikSuccess(data.mediaUrl),
+        };
     }
   }
 
@@ -1020,9 +1138,10 @@ class IsometrikCallSdk {
       conversationId: conversationId,
       meetingImageUrl: meetingImageUrl,
     );
-    final created = await meetings.createMeeting(
+    // Group meetings are v2 ("public") meetings, as on the web SDK.
+    final created = await meetings.createPublicMeeting(
       body: body,
-      onLateSuccess: _leaveAbandonedMeeting,
+      onLateSuccess: (m) => _leaveAbandonedMeeting(m, isPublic: true),
     );
     switch (created) {
       case IsometrikFailure(:final error):
@@ -1034,6 +1153,7 @@ class IsometrikCallSdk {
           return const IsometrikFailure(IsometrikInvalidResponse());
         }
         _markLocalOutgoingMeeting(mid);
+        _publicMeetingIds.add(mid);
         if (memberIds.length > 1 || data.isGroupMeeting) {
           _groupMeetingIds.add(mid);
         }
@@ -1062,8 +1182,14 @@ class IsometrikCallSdk {
   }
 
   /// Join an existing meeting from the list (Swift `IsometrikCall.joinCall(meetingId:)`).
+  ///
+  /// [publicMeeting]: join a v2 meeting (`/meetings/v2/join` then
+  /// `/meetings/v2/publish/start`, like the web SDK's `joinMeeting`) instead
+  /// of accepting through `/meetings/v1/accept`. Meetings this SDK created or
+  /// joined on v2 always use the v2 path.
   Future<IsometrikResult<IsometrikMeeting>> joinMeeting({
     required String meetingId,
+    bool publicMeeting = false,
   }) async {
     final deviceId = session.deviceId;
     final cfg = session.configuration;
@@ -1084,11 +1210,15 @@ class IsometrikCallSdk {
         IsometrikServerMessageError('Already on another call.'),
       );
     }
-    final accepted = await meetings.acceptCall(
-      meetingId: meetingId,
-      deviceId: deviceId,
-      onLateSuccess: (m) => _leaveAbandonedMeeting(m, meetingId: meetingId),
-    );
+    final usePublic = publicMeeting || isPublicMeeting(meetingId);
+    final accepted = usePublic
+        ? await _joinPublicMeeting(meetingId, deviceId)
+        : await meetings.acceptCall(
+            meetingId: meetingId,
+            deviceId: deviceId,
+            onLateSuccess: (m) =>
+                _leaveAbandonedMeeting(m, meetingId: meetingId),
+          );
     switch (accepted) {
       case IsometrikFailure(:final error):
         return IsometrikFailure(error);
@@ -1105,6 +1235,7 @@ class IsometrikCallSdk {
         final hasVideo =
             _resolveCallType(primary: data) != IsometrikLiveCallType.audioCall;
         _terminatedMeetings.remove(mid);
+        if (usePublic) _publicMeetingIds.add(mid);
         if (data.isGroupMeeting) _groupMeetingIds.add(mid);
         // Context first, so MQTT events racing the native start are routed.
         meetingRouterContext.callDetailsMeetingId = mid;
@@ -1125,6 +1256,124 @@ class IsometrikCallSdk {
         );
         return IsometrikSuccess(data);
     }
+  }
+
+  /// v2 join: membership (400 = already a member), then publish/start,
+  /// filling fields the publish response leaves out from the meetings list.
+  Future<IsometrikResult<IsometrikMeeting>> _joinPublicMeeting(
+    String meetingId,
+    String deviceId,
+  ) async {
+    final joined = await meetings.joinPublicMeeting(meetingId: meetingId);
+    if (joined case IsometrikFailure(
+      :final error,
+    ) when _statusCodeOf(error) != 400) {
+      return IsometrikFailure(error);
+    }
+    final listed = await meetings.getMeetings();
+    final listedMeeting = switch (listed) {
+      IsometrikSuccess(:final data) =>
+        data.where((m) => m.meetingId == meetingId).firstOrNull,
+      IsometrikFailure() => null,
+    };
+    final published = await meetings.startPublicPublishing(
+      meetingId: meetingId,
+      deviceId: deviceId,
+    );
+    switch (published) {
+      case IsometrikFailure(:final error):
+        return IsometrikFailure(error);
+      case IsometrikSuccess(:final data):
+        return IsometrikSuccess(
+          IsometrikMeeting.fromJson(<String, dynamic>{
+            ...?listedMeeting?.toJson(),
+            ...data.toJson(),
+            'meetingId': data.meetingId ?? meetingId,
+          }),
+        );
+    }
+  }
+
+  static int? _statusCodeOf(IsometrikApiError error) => switch (error) {
+    IsometrikHttpError(:final statusCode) => statusCode,
+    IsometrikServerMessageError(:final statusCode) => statusCode,
+    _ => null,
+  };
+
+  /// True for v2 ("public") meetings this SDK created or joined.
+  bool isPublicMeeting(String? meetingId) {
+    final mid = meetingId?.trim() ?? '';
+    return mid.isNotEmpty && _publicMeetingIds.contains(mid);
+  }
+
+  /// Leave [meetingId] through the route of its kind (v1 or v2).
+  Future<IsometrikResult<Null>> leaveMeeting({
+    required String meetingId,
+  }) async {
+    final mid = meetingId.trim();
+    final public = isPublicMeeting(mid);
+    final r = public
+        ? await meetings.leavePublicMeeting(meetingId: mid)
+        : await meetings.leaveMeeting(meetingId: mid);
+    if (public && r is IsometrikSuccess) _publicMeetingIds.remove(mid);
+    return r;
+  }
+
+  /// Stop publishing but stay a member of [meetingId], so the user can rejoin
+  /// (scheduled calls). v1 `/publish/stop`, or v2 for public meetings.
+  /// See [IsometrikCallController.endCall] `keepMembership`.
+  Future<IsometrikResult<Null>> stopPublishing({required String meetingId}) {
+    final mid = meetingId.trim();
+    return isPublicMeeting(mid)
+        ? meetings.stopPublicPublishing(meetingId: mid)
+        : meetings.stopPublishing(meetingId: mid);
+  }
+
+  /// LiveKit data topic for call signals in v2 meetings (shared with web).
+  static const String publicCallControlTopic = 'isometrik.call.control.v1';
+
+  /// Called by [IsometrikCallController] while its room is connected, so
+  /// signals for a public meeting go over LiveKit data.
+  void attachPublicSignalChannel(
+    String meetingId,
+    Future<void> Function(List<int> payload) send,
+  ) {
+    final mid = meetingId.trim();
+    if (mid.isNotEmpty) _publicSignalChannels[mid] = send;
+  }
+
+  void detachPublicSignalChannel(String meetingId) {
+    _publicSignalChannels.remove(meetingId.trim());
+  }
+
+  /// A [publicCallControlTopic] message from the room. Routed like the MQTT
+  /// `messagePublished` event, for public meetings and for the current call
+  /// (a web-created group accepted here through v1 still gets the
+  /// creator's signals over LiveKit data).
+  void handlePublicSignal(List<int> data, {String? participantIdentity}) {
+    Map<String, dynamic>? payload;
+    try {
+      final decoded = jsonDecode(utf8.decode(data));
+      if (decoded is Map<String, dynamic>) payload = decoded;
+    } catch (_) {}
+    if (payload == null) return;
+    final mid = jsonString(payload['meetingId'])?.trim();
+    final body = jsonString(payload['body']);
+    final senderId = jsonString(payload['senderId']) ?? participantIdentity;
+    if (mid == null || mid.isEmpty || body == null || senderId == null) return;
+    final known =
+        isPublicMeeting(mid) ||
+        meetingRouterContext.callDetailsMeetingId == mid ||
+        meetingRouterContext.uiMeetingId == mid;
+    if (!known) return;
+    meetingRouter.dispatch(
+      IsometrikMeeting.fromJson(<String, dynamic>{
+        'action': IsometrikMeetingAction.messagePublished.rawValue,
+        'meetingId': mid,
+        'body': body,
+        'senderId': senderId,
+      }),
+    );
   }
 
   /// When callee accepts from CallKit / UI — mirrors `accpetCall`.
@@ -1196,7 +1445,7 @@ class IsometrikCallSdk {
     meetingId,
     label: 'leave',
     inFlight: _leaveInFlightMeetingIds,
-    send: (mid) => meetings.leaveMeeting(meetingId: mid),
+    send: (mid) => leaveMeeting(meetingId: mid),
   );
 
   /// Idempotent wrapper for `rejectCall` to avoid duplicate terminal calls.
@@ -1257,7 +1506,11 @@ class IsometrikCallSdk {
   /// this device already gave up on the call, so leave it. Otherwise the
   /// other side keeps ringing (create) or sees a member who never arrives
   /// (accept).
-  void _leaveAbandonedMeeting(IsometrikMeeting data, {String? meetingId}) {
+  void _leaveAbandonedMeeting(
+    IsometrikMeeting data, {
+    String? meetingId,
+    bool isPublic = false,
+  }) {
     final mid = (data.meetingId ?? meetingId)?.trim();
     if (mid == null || mid.isEmpty) return;
     if (meetingRouterContext.callDetailsMeetingId?.trim() == mid) {
@@ -1266,11 +1519,10 @@ class IsometrikCallSdk {
     }
     IsometrikLog.w(_tag, 'late success for abandoned call $mid, leaving');
     _markTerminated(mid);
-    unawaited(
-      meetings
-          .leaveMeeting(meetingId: mid)
-          .then<void>((_) {}, onError: (Object _) {}),
-    );
+    final leave = isPublic
+        ? meetings.leavePublicMeeting(meetingId: mid)
+        : meetings.leaveMeeting(meetingId: mid);
+    unawaited(leave.then<void>((_) {}, onError: (Object _) {}));
   }
 
   /// Treat [meetingId] as a group call: one invitee declining no longer ends
@@ -1290,6 +1542,12 @@ class IsometrikCallSdk {
     if (deviceId == null) {
       return const IsometrikFailure(IsometrikInvalidResponse());
     }
+    if (isPublicMeeting(meetingId)) {
+      return meetings.startPublicPublishing(
+        meetingId: meetingId,
+        deviceId: deviceId,
+      );
+    }
     return meetings.startPublishing(meetingId: meetingId, deviceId: deviceId);
   }
 
@@ -1301,6 +1559,28 @@ class IsometrikCallSdk {
     final deviceId = session.deviceId;
     if (deviceId == null) {
       return const IsometrikFailure(IsometrikInvalidResponse());
+    }
+    // Public (v2) meetings signal over LiveKit data, like the web SDK. Before
+    // the room is up there is no channel yet: fall back to REST.
+    final channel = isPublicMeeting(meetingId)
+        ? _publicSignalChannels[meetingId.trim()]
+        : null;
+    final senderId = session.userId;
+    if (channel != null && senderId != null) {
+      try {
+        await channel(
+          utf8.encode(
+            jsonEncode(<String, String>{
+              'meetingId': meetingId,
+              'body': messageBody,
+              'senderId': senderId,
+            }),
+          ),
+        );
+        return const IsometrikSuccess<Null>(null);
+      } catch (e) {
+        IsometrikLog.w(_tag, 'public signal failed, using REST', e);
+      }
     }
     return meetings.publishMessage(
       meetingId: meetingId,
@@ -1851,6 +2131,9 @@ class IsometrikCallSdk {
 
   /// Logout: invalidate PushKit token on server, disconnect MQTT, clear session.
   Future<void> logout() async {
+    // Requests sent while logging out (push token removal) may 401 with an
+    // old token; that is not a session expiry the host should react to.
+    _sessionExpiredNotified = true;
     detachMeetingRouter();
     meetingRouterContext.reset();
     await disconnectMqtt();
@@ -1859,6 +2142,8 @@ class IsometrikCallSdk {
     _incomingRingStartedAt.clear();
     _loggedMeetings.clear();
     _groupMeetingIds.clear();
+    _publicMeetingIds.clear();
+    _publicSignalChannels.clear();
     final t = pushKitTokenStore.lastSyncedToken ?? pushKitTokenStore.newToken;
     if (t != null && t.isNotEmpty) {
       await _meetings?.updatePushRegistryApnsToken(
@@ -2823,6 +3108,8 @@ class IsometrikCallSdk {
           peerImageUrl: groupImageUrl ?? data.meetingImageUrl,
           isGroupCall: true,
           members: _resolveMembers(primary: data),
+          // Created on v2: the creator is already publishing (as on web).
+          publishingAlreadyStarted: isPublicMeeting(mid),
           preflightPermissionsOnInit: triggerPermissionsOnCallIntent,
         );
       case IsometrikFailure(:final error):
@@ -2836,13 +3123,20 @@ class IsometrikCallSdk {
   /// [IsometrikCallStatus.connecting].
   ///
   /// [displayName] / [imageUrl] override what the meeting payload provides.
+  ///
+  /// [publicMeeting]: join a v2 meeting (e.g. a web-created group or shared
+  /// meeting link); see [joinMeeting].
   Future<IsometrikCallController?> joinCall({
     required String meetingId,
     String? displayName,
     String? imageUrl,
+    bool publicMeeting = false,
     bool triggerPermissionsOnCallIntent = true,
   }) async {
-    final r = await joinMeeting(meetingId: meetingId);
+    final r = await joinMeeting(
+      meetingId: meetingId,
+      publicMeeting: publicMeeting,
+    );
     switch (r) {
       case IsometrikSuccess(:final data):
         final mid = data.meetingId ?? meetingId;
@@ -2865,12 +3159,63 @@ class IsometrikCallSdk {
           isGroupCall: isGroup,
           members: _resolveMembers(primary: data),
           initialStatus: IsometrikCallStatus.connecting,
+          // The v2 join already called publish/start.
+          publishingAlreadyStarted: isPublicMeeting(mid),
           preflightPermissionsOnInit: triggerPermissionsOnCallIntent,
         );
       case IsometrikFailure(:final error):
         IsometrikLog.w(_tag, 'joinCall failed', error);
         return null;
     }
+  }
+
+  /// Connects to a meeting your backend already created (it returned
+  /// `meetingId` and `rtcToken`): no accept / reject handshake, the
+  /// controller starts in [IsometrikCallStatus.connecting] and joins the
+  /// media room at once. Same as the web SDK's `connectToMeeting`.
+  ///
+  /// Pass [publishingAlreadyStarted] when the backend already authorized
+  /// publishing (or you called publish/start to get the token), so no second
+  /// publish/start request is sent. Returns null without a `meetingId` or
+  /// `rtcToken`.
+  IsometrikCallController? connectCall(
+    IsometrikMeeting meeting, {
+    String? peerName,
+    String? peerImageUrl,
+    bool publishingAlreadyStarted = false,
+    bool triggerPermissionsOnCallIntent = true,
+  }) {
+    final mid = meeting.meetingId?.trim() ?? '';
+    final token = meeting.rtcToken?.trim() ?? '';
+    if (mid.isEmpty || token.isEmpty) {
+      IsometrikLog.w(_tag, 'connectCall needs meetingId and rtcToken');
+      return null;
+    }
+    final isGroup = meeting.isGroupMeeting;
+    if (isGroup) _groupMeetingIds.add(mid);
+    _terminatedMeetings.remove(mid);
+    meetingRouterContext.callDetailsMeetingId = mid;
+    meetingRouterContext.callAnsweredByDeviceId = session.deviceId;
+    final name = (peerName?.trim().isNotEmpty ?? false)
+        ? peerName!.trim()
+        : isGroup
+        ? (meeting.groupTitle ?? 'Group call')
+        : _resolvePeerName(primary: meeting, fallback: 'Meeting');
+    return IsometrikCallController(
+      sdk: this,
+      meetingId: mid,
+      peerName: name,
+      isOutgoing: false,
+      hasVideo:
+          _resolveCallType(primary: meeting) != IsometrikLiveCallType.audioCall,
+      rtcToken: token,
+      peerImageUrl: peerImageUrl ?? _resolveIncomingImageUrl(primary: meeting),
+      isGroupCall: isGroup,
+      members: _resolveMembers(primary: meeting),
+      initialStatus: IsometrikCallStatus.connecting,
+      publishingAlreadyStarted: publishingAlreadyStarted,
+      preflightPermissionsOnInit: triggerPermissionsOnCallIntent,
+    );
   }
 
   Future<void> dispose() async {
@@ -2881,6 +3226,7 @@ class IsometrikCallSdk {
     await mqtt.dispose();
     _http?.close();
     await _callLogController.close();
+    await _sessionExpiredController.close();
   }
 }
 

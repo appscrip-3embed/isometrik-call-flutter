@@ -1,3 +1,54 @@
+## Unreleased
+
+Kept in step with the web SDK (`isometrik-call-sdk-web` 0.5.0); see
+`SDK_PARITY.md`.
+
+* **Session expiry** — new `IsometrikCallSdk.sessionExpired` stream. It fires
+  once per session when a request made with the user's token returns 401.
+  Log the user in again and call `updateUserSession`, which re-arms it.
+  Login (auth-header) requests never trigger it, nor does `logout`.
+* **Empty meetings list** — `getMeetings()` returns an empty list for the
+  API's `404 "No meetings found."` instead of a failure.
+* **Error details** — `IsometrikServerMessageError` has a new optional
+  `statusCode`. Client errors (4xx except 429) whose body carries only `msg`
+  / `message` now become `IsometrikServerMessageError` with that text, not a
+  bare `IsometrikHttpError`. 5xx responses are unchanged and stay retryable.
+* **Tolerant parsing** — `IsometrikMeetingAck`, `IsometrikCallMember`,
+  `IsometrikDirectoryUser`, `IsometrikAuthSession` and the meetings / users
+  lists accept numbers and booleans sent as strings (and the reverse)
+  instead of failing with a decoding error. `IsometrikMeeting.fromJson`
+  unwraps `{meeting: {...}}` (and `{data: {...}}` when there is no top-level
+  meeting id); `IsometrikDirectoryUser.fromJson` unwraps `{user: {...}}` /
+  `{data: {...}}`.
+* **Group calls on v2 meetings** — `createMeetingWithMembers` / `startGroupCall`
+  now create a v2 ("public") meeting (`POST /meetings/v2/meeting`), as the
+  web SDK does. For those meetings the SDK leaves through
+  `DELETE /meetings/v2/leave` and sends call signals over LiveKit data (topic
+  `isometrik.call.control.v1`, `IsometrikCallSdk.publicCallControlTopic`)
+  once the room is up, falling back to REST before that. Signals received
+  on that topic are routed like MQTT `messagePublished` events, for v2
+  meetings and for the current call (so a web-created group accepted here
+  works). New `isPublicMeeting(meetingId)`.
+* **Join a v2 meeting** — `joinMeeting(publicMeeting: true)` /
+  `joinCall(publicMeeting: true)` join through `/meetings/v2/join` +
+  `/meetings/v2/publish/start` (web `joinMeeting`) instead of
+  `/meetings/v1/accept`. Default behaviour is unchanged.
+* **Keep membership** — `IsometrikCallController.endCall(keepMembership: true)`
+  only stops publishing (`POST /meetings/v1/publish/stop`, or v2), so the
+  user can rejoin a scheduled call. New `IsometrikCallSdk.stopPublishing` and
+  `leaveMeeting` (both pick the v1 or v2 route).
+* **Backend-created meetings** — `IsometrikCallSdk.connectCall(meeting,
+  publishingAlreadyStarted:)` returns a controller that joins the media room
+  at once (web `connectToMeeting`). New controller flag
+  `publishingAlreadyStarted` skips the `startPublishing` request.
+* **Users** — `createUser(IsometrikCreateUserRequest)` (`POST /chat/user`) and
+  `uploadUserProfileImage(bytes:, mimeType:, userIdentifier:)`: gets a
+  presigned URL (`GET /chat/user/presignedurl/create`) and PUTs the image
+  (HTTPS only; JPG / PNG / GIF / WebP up to 10 MB). Returns the image URL.
+* **Faster answer** — an outgoing call warms up the LiveKit connection
+  (`Room.prepareConnection`) while it rings (`IsometrikLiveKitSessionManager
+  .prepare`). It does not join the room before the call is answered.
+
 ## 1.0.0
 
 ### Upgrading from 0.0.1

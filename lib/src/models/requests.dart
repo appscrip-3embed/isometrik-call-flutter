@@ -148,6 +148,43 @@ class IsometrikUpdateUserRequest {
   };
 }
 
+/// Body for `POST /chat/user` (create a user). Same fields and defaults as
+/// the web SDK's `IsometrikCreateUserRequest`.
+class IsometrikCreateUserRequest {
+  const IsometrikCreateUserRequest({
+    required this.userName,
+    required this.userIdentifier,
+    required this.password,
+    required this.userProfileImageUrl,
+    this.metaData = const <String, String>{},
+    this.messageNotificationEmail,
+    this.emailNotifications = true,
+    this.clubEmailNotifications = true,
+  });
+
+  final String userName;
+  final String userIdentifier;
+  final String password;
+  final String userProfileImageUrl;
+  final Map<String, String> metaData;
+
+  /// Defaults to [userIdentifier].
+  final String? messageNotificationEmail;
+  final bool emailNotifications;
+  final bool clubEmailNotifications;
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'userName': userName,
+    'userIdentifier': userIdentifier,
+    'password': password,
+    'metaData': metaData,
+    'messageNotificationEmail': messageNotificationEmail ?? userIdentifier,
+    'emailNotifications': emailNotifications,
+    'clubEmailNotifications': clubEmailNotifications,
+    'userProfileImageUrl': userProfileImageUrl,
+  };
+}
+
 /// Body for `PUT /meetings/v1/members` — add people to a running meeting.
 class IsometrikAddMeetingMembersRequest {
   const IsometrikAddMeetingMembersRequest({

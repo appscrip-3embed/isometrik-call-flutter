@@ -146,6 +146,10 @@ class IsometrikMeetingRouter {
     }
   }
 
+  /// Routes [meeting] as if it had arrived over MQTT and emits the result
+  /// on [events] (e.g. call signals received over LiveKit data).
+  void dispatch(IsometrikMeeting meeting) => _emitRouted(meeting);
+
   void _emitRouted(IsometrikMeeting meeting) {
     for (final IsometrikRoutedMeetingEvent e in route(meeting)) {
       if (!_controller.isClosed) {

@@ -23,6 +23,7 @@ class IsometrikHttpClient {
     this.debugLog,
     bool debugLogFullSecrets = false,
     this.timeout = const Duration(seconds: 20),
+    this.onUnauthorized,
   }) : _client = httpClient ?? http.Client(),
        // Never print secrets from a release build, whatever the host passed.
        debugLogFullSecrets = debugLogFullSecrets && !kReleaseMode;
@@ -39,6 +40,10 @@ class IsometrikHttpClient {
 
   /// Per-request timeout; a timed-out request returns [IsometrikNetworkError].
   final Duration timeout;
+
+  /// Called when a request sent with the user's token (meeting headers)
+  /// returns 401: the session expired. Auth requests (login) never call it.
+  final void Function(IsometrikApiError error)? onUnauthorized;
   final http.Client _client;
 
   static const int _maxBodyLogChars = 4000;
@@ -145,11 +150,54 @@ class IsometrikHttpClient {
 
     // Prefer API body (`error`, `errorCode`) for any non-2xx — e.g. 404 authenticate:
     // `{"error":"User not found.","errorCode":1}` (see swagger Error_404_authenticate_user).
-    final IsometrikApiError? fromBody = _tryParseServerErrorBody(raw);
-    if (fromBody != null) {
-      return IsometrikFailure(fromBody);
+    final IsometrikApiError error =
+        _tryParseServerErrorBody(raw, response.statusCode) ??
+        IsometrikHttpError(response.statusCode);
+    if (response.statusCode == 401 && useMeetingHeaders) {
+      onUnauthorized?.call(error);
     }
-    return IsometrikFailure(IsometrikHttpError(response.statusCode));
+    return IsometrikFailure(error);
+  }
+
+  /// PUTs raw [bytes] to a presigned upload [url] (HTTPS only; no
+  /// Isometrik headers are sent there).
+  Future<IsometrikResult<Null>> putBinary(
+    String url,
+    List<int> bytes, {
+    String? contentType,
+  }) async {
+    final Uri uri;
+    try {
+      uri = Uri.parse(url);
+    } catch (_) {
+      return const IsometrikFailure(
+        IsometrikServerMessageError('Presigned upload URL is invalid.'),
+      );
+    }
+    if (uri.scheme != 'https') {
+      return const IsometrikFailure(
+        IsometrikServerMessageError('Presigned upload URL must use HTTPS.'),
+      );
+    }
+    _log('--> PUT ${uri.replace(query: '')} (${bytes.length} bytes)');
+    try {
+      final response = await _client
+          .put(
+            uri,
+            headers: <String, String>{'Content-Type': ?contentType},
+            body: bytes,
+          )
+          .timeout(timeout);
+      _log('<-- ${response.statusCode} (upload)');
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        return IsometrikFailure(IsometrikHttpError(response.statusCode));
+      }
+      return const IsometrikSuccess<Null>(null);
+    } on TimeoutException {
+      return const IsometrikFailure(IsometrikNetworkError('Upload timed out'));
+    } catch (e) {
+      return IsometrikFailure(IsometrikNetworkError(e.toString()));
+    }
   }
 
   Future<http.Response> _send(
@@ -175,20 +223,33 @@ class IsometrikHttpClient {
     };
   }
 
-  /// Swagger: `error` + optional `errorCode` on failed requests.
-  static IsometrikApiError? _tryParseServerErrorBody(String raw) {
+  /// Swagger: `error` + optional `errorCode` on failed requests. Client
+  /// errors (4xx other than 429) also fall back to `msg` / `message`, e.g.
+  /// `404 {"msg":"No meetings found."}`; server errors keep
+  /// [IsometrikHttpError] unless they carry `error`, so they stay retryable.
+  static IsometrikApiError? _tryParseServerErrorBody(
+    String raw,
+    int statusCode,
+  ) {
     try {
       final Object? decoded = jsonDecode(raw);
       if (decoded is! Map<String, dynamic>) {
         return null;
       }
-      final String? msg = decoded['error'] as String?;
-      if (msg == null || msg.isEmpty) {
+      final bool clientError =
+          statusCode >= 400 && statusCode < 500 && statusCode != 429;
+      String? text(Object? v) => v is String && v.trim().isNotEmpty ? v : null;
+      final String? msg =
+          text(decoded['error']) ??
+          (clientError
+              ? text(decoded['msg']) ?? text(decoded['message'])
+              : null);
+      if (msg == null) {
         return null;
       }
       final Object? code = decoded['errorCode'];
       final String suffix = code != null ? ' (errorCode: $code)' : '';
-      return IsometrikServerMessageError('$msg$suffix');
+      return IsometrikServerMessageError('$msg$suffix', statusCode: statusCode);
     } catch (_) {
       return null;
     }

@@ -1,4 +1,5 @@
 import 'enums.dart';
+import 'json_parsing.dart';
 import 'user.dart';
 
 /// Mirrors Swift `ISMMeetings`.
@@ -6,12 +7,19 @@ class IsometrikMeetingsList {
   const IsometrikMeetingsList({this.msg, this.meetings});
 
   factory IsometrikMeetingsList.fromJson(Map<String, dynamic> json) {
-    final list = json['meetings'] as List<dynamic>?;
+    final list = json['meetings'];
     return IsometrikMeetingsList(
-      msg: json['msg'] as String?,
-      meetings: list
-          ?.map((e) => IsometrikMeeting.fromJson(e as Map<String, dynamic>))
-          .toList(),
+      msg: jsonString(json['msg']),
+      meetings: list is List
+          ? list
+                .whereType<Map>()
+                .map(
+                  (e) => IsometrikMeeting.fromJson(
+                    e.map((k, v) => MapEntry(k.toString(), v)),
+                  ),
+                )
+                .toList()
+          : null,
     );
   }
 
@@ -42,7 +50,32 @@ class IsometrikMeeting {
     this.creationTime,
   });
 
+  /// Some endpoints wrap the meeting (`{meeting: {...}}`, or `{data: {...}}`
+  /// with no meeting id at the top level); the wrapped fields are merged over
+  /// the outer ones, as in the web SDK. `action` and `uid` stay outer.
   factory IsometrikMeeting.fromJson(Map<String, dynamic> json) {
+    final wrapped =
+        jsonObject(json, 'meeting') ??
+        (_hasMeetingId(json) ? null : jsonObject(json, 'data'));
+    if (wrapped != null) {
+      return IsometrikMeeting._fromFlatJson(<String, dynamic>{
+        ...json,
+        ...wrapped,
+        'action': json['action'],
+        'uid': json['uid'],
+      });
+    }
+    return IsometrikMeeting._fromFlatJson(json);
+  }
+
+  static bool _hasMeetingId(Map<String, dynamic> json) =>
+      json['meetingId'] != null ||
+      json['callId'] != null ||
+      json['call_id'] != null ||
+      json['roomId'] != null ||
+      json['meeting_id'] != null;
+
+  factory IsometrikMeeting._fromFlatJson(Map<String, dynamic> json) {
     // PushKit / MQTT payloads sometimes serialize numbers as strings (or other
     // JSON types). Keep parsing tolerant so incoming-call routing doesn't
     // silently fail.
@@ -364,8 +397,8 @@ class IsometrikMeetingAck {
 
   factory IsometrikMeetingAck.fromJson(Map<String, dynamic> json) {
     return IsometrikMeetingAck(
-      membersCount: json['membersCount'] as int?,
-      error: json['error'] as String?,
+      membersCount: jsonInt(json['membersCount']),
+      error: jsonString(json['error']),
     );
   }
 
