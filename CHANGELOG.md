@@ -1,3 +1,23 @@
+## Unreleased
+
+### Android fixes
+
+* **Device id** — `IsometrikDeviceId` now returns `Settings.Secure.ANDROID_ID`
+  on Android (new platform method `getAndroidId`). It used to return
+  `AndroidDeviceInfo.id`, which is `Build.ID`: a firmware label shared by every
+  phone on the same build. Two such phones looked like one device to the
+  backend (meeting creator, MQTT client id, push registration), so calls
+  between them did not ring. Falls back to `Build.ID`, with a warning, only
+  when ANDROID_ID is missing. Hosts that pass their own `session.deviceId`
+  should use the same value.
+* **Audio mode** — answering no longer sets `MODE_IN_COMMUNICATION` before
+  LiveKit starts. flutter_webrtc's AudioSwitch saved that forced mode as the
+  one to restore, so the phone stayed in call mode after every answered call.
+  AudioSwitch now owns the mode end to end.
+* **Diagnostics** — logcat warns (tag `IsometrikFlutterCall`) when an incoming
+  call cannot alert fully: notifications off, the incoming channel lowered,
+  or full-screen intents not allowed (Android 14+).
+
 ## 1.0.0
 
 ### Upgrading from 0.0.1

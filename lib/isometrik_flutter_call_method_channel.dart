@@ -151,6 +151,10 @@ class MethodChannelIsometrikFlutterCall extends IsometrikFlutterCallPlatform {
   }
 
   @override
+  Future<String?> getAndroidId() =>
+      methodChannel.invokeMethod<String>('getAndroidId');
+
+  @override
   Future<void> reportOutgoingCallConnected() async {
     await methodChannel.invokeMethod<void>('reportOutgoingCallConnected');
   }

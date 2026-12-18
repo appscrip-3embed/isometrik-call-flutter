@@ -319,15 +319,23 @@ class IsometrikFlutterCallPlugin :
             syncLockScreen()
         }
 
-        private fun setCommunicationMode(context: Context) {
-            // Route mic/speaker for VoIP when waking from notification / lock (LiveKit/WebRTC
-            // expect communication mode; ringtone may have left another mode active).
-            try {
-                val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-                am?.mode = AudioManager.MODE_IN_COMMUNICATION
-            } catch (t: Throwable) {
-                Log.w(logTag, "Could not set MODE_IN_COMMUNICATION", t)
-            }
+        /** Value Android returned for every device on some 2.2 builds; never an identity. */
+        private const val brokenAndroidId = "9774d56d682e549c"
+
+        /**
+         * `Settings.Secure.ANDROID_ID`: unique per device, user and app signing key,
+         * kept across reinstalls (Android 8+), not copied by backup / restore.
+         * Null when the platform has none.
+         */
+        @android.annotation.SuppressLint("HardwareIds")
+        internal fun readAndroidId(context: Context): String? = try {
+            android.provider.Settings.Secure
+                .getString(context.contentResolver, android.provider.Settings.Secure.ANDROID_ID)
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() && !it.equals(brokenAndroidId, ignoreCase = true) }
+        } catch (t: Throwable) {
+            Log.w(logTag, "ANDROID_ID unavailable", t)
+            null
         }
 
         /**
@@ -353,7 +361,13 @@ class IsometrikFlutterCallPlugin :
             clearRinging(context, id)
             activeCallId = id
             outgoingCallId = null
-            setCommunicationMode(context)
+            // The audio mode is left to flutter_webrtc's AudioSwitch, which sets
+            // MODE_IN_COMMUNICATION when LiveKit opens the microphone and restores
+            // the mode it found when the call ends. Setting it here first made
+            // AudioSwitch save MODE_IN_COMMUNICATION as the mode to restore, so the
+            // phone stayed in call mode after every answered call (media on the
+            // earpiece, volume keys on call volume, next call's routing off).
+            Log.d(logTag, "Answered $id")
             val receiver = routeCallEvent("callAnswered", payload, uiOnly = true)
             notifyRingClosed(id, "answered", except = receiver)
             syncLockScreen()
@@ -530,6 +544,11 @@ class IsometrikFlutterCallPlugin :
 
             "canMakeOutgoingCall" -> {
                 result.success(true)
+            }
+
+            "getAndroidId" -> {
+                val context = applicationContext ?: activity
+                result.success(context?.let { readAndroidId(it) })
             }
 
             "wasCallKitReportedNatively" -> {
@@ -1135,13 +1154,46 @@ class IsometrikFlutterCallPlugin :
                 acceptPendingIntent
             )
         )
+        if (!inApp) logIncomingAlertLimits(context)
         try {
             NotificationManagerCompat.from(context).notify(incomingNotificationId, builder.build())
+            Log.d(logTag, "Incoming notification posted for $callId (inApp=$inApp)")
         } catch (e: Throwable) {
             // Never crash host app from notification posting.
             Log.e(logTag, "Failed to post incoming notification", e)
         }
 
+    }
+
+    /**
+     * Logs the device settings that turn a ringing call into a plain heads-up, or
+     * hide it: notifications off, the incoming channel lowered by the user, or (Android
+     * 14+) full-screen intents not allowed, so a locked phone only shows a notification.
+     */
+    private fun logIncomingAlertLimits(context: Context) {
+        try {
+            if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) {
+                Log.w(logTag, "Notifications are off for this app: incoming calls cannot ring visibly")
+            }
+            val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val importance = manager.getNotificationChannel(notificationChannelId)?.importance
+                if (importance != null && importance < NotificationManager.IMPORTANCE_HIGH) {
+                    Log.w(logTag, "Incoming-call channel importance is $importance: no heads-up")
+                }
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+                !manager.canUseFullScreenIntent()
+            ) {
+                Log.w(
+                    logTag,
+                    "Full-screen intents not allowed (Android 14+): a locked phone shows the call " +
+                        "as a notification only. Settings > Apps > Special app access > Full screen intents.",
+                )
+            }
+        } catch (t: Throwable) {
+            Log.w(logTag, "Could not read notification settings", t)
+        }
     }
 
     private fun createAcceptPendingIntent(context: Context, callId: String): PendingIntent? {
