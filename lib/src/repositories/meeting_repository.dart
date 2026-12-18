@@ -20,9 +20,17 @@ class IsometrikMeetingRepository {
     return r.when(
       success: (data) =>
           IsometrikSuccess(data.meetings ?? <IsometrikMeeting>[]),
-      failure: IsometrikFailure.new,
+      // The API answers an empty list with 404 "No meetings found.".
+      failure: (e) => _isNoMeetingsFound(e)
+          ? const IsometrikSuccess(<IsometrikMeeting>[])
+          : IsometrikFailure(e),
     );
   }
+
+  static bool _isNoMeetingsFound(IsometrikApiError e) =>
+      e is IsometrikServerMessageError &&
+      e.statusCode == 404 &&
+      e.message.trim().toLowerCase().startsWith('no meetings found');
 
   /// [onLateSuccess] runs if the request timed out but the meeting was
   /// created anyway (see [IsometrikHttpClient.sendJson]).

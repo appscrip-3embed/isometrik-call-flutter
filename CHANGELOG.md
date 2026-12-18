@@ -1,3 +1,26 @@
+## Unreleased
+
+Kept in step with the web SDK (`isometrik-call-sdk-web` 0.5.0); see
+`SDK_PARITY.md`.
+
+* **Session expiry** — new `IsometrikCallSdk.sessionExpired` stream. It fires
+  once per session when a request made with the user's token returns 401.
+  Log the user in again and call `updateUserSession`, which re-arms it.
+  Login (auth-header) requests never trigger it, nor does `logout`.
+* **Empty meetings list** — `getMeetings()` returns an empty list for the
+  API's `404 "No meetings found."` instead of a failure.
+* **Error details** — `IsometrikServerMessageError` has a new optional
+  `statusCode`. Client errors (4xx except 429) whose body carries only `msg`
+  / `message` now become `IsometrikServerMessageError` with that text, not a
+  bare `IsometrikHttpError`. 5xx responses are unchanged and stay retryable.
+* **Tolerant parsing** — `IsometrikMeetingAck`, `IsometrikCallMember`,
+  `IsometrikDirectoryUser`, `IsometrikAuthSession` and the meetings / users
+  lists accept numbers and booleans sent as strings (and the reverse)
+  instead of failing with a decoding error. `IsometrikMeeting.fromJson`
+  unwraps `{meeting: {...}}` (and `{data: {...}}` when there is no top-level
+  meeting id); `IsometrikDirectoryUser.fromJson` unwraps `{user: {...}}` /
+  `{data: {...}}`.
+
 ## 1.0.0
 
 ### Upgrading from 0.0.1

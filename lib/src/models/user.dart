@@ -1,3 +1,5 @@
+import 'json_parsing.dart';
+
 /// Search / directory user — mirrors `ISMCallUser`.
 class IsometrikDirectoryUser {
   const IsometrikDirectoryUser({
@@ -10,15 +12,18 @@ class IsometrikDirectoryUser {
     required this.createdAt,
   });
 
+  /// Accepts the user itself or a `{user: {...}}` / `{data: {...}}` wrapper
+  /// (same as the web SDK).
   factory IsometrikDirectoryUser.fromJson(Map<String, dynamic> json) {
+    final src = jsonObject(json, 'user') ?? jsonObject(json, 'data') ?? json;
     return IsometrikDirectoryUser(
-      userProfileImageUrl: json['userProfileImageUrl'] as String? ?? '',
-      userName: json['userName'] as String? ?? '',
-      userIdentifier: json['userIdentifier'] as String? ?? '',
-      userId: json['userId'] as String? ?? '',
-      updatedAt: json['updatedAt'] as int? ?? 0,
-      notification: json['notification'] as bool? ?? false,
-      createdAt: json['createdAt'] as int? ?? 0,
+      userProfileImageUrl: jsonString(src['userProfileImageUrl']) ?? '',
+      userName: jsonString(src['userName']) ?? '',
+      userIdentifier: jsonString(src['userIdentifier']) ?? '',
+      userId: jsonString(src['userId']) ?? '',
+      updatedAt: jsonInt(src['updatedAt']) ?? 0,
+      notification: jsonBool(src['notification']) ?? false,
+      createdAt: jsonInt(src['createdAt']) ?? 0,
     );
   }
 
@@ -35,14 +40,18 @@ class IsometrikDirectoryUsers {
   const IsometrikDirectoryUsers({required this.users, required this.msg});
 
   factory IsometrikDirectoryUsers.fromJson(Map<String, dynamic> json) {
-    final list = json['users'] as List<dynamic>? ?? [];
+    final raw = json['users'];
+    final list = raw is List ? raw : const <Object?>[];
     return IsometrikDirectoryUsers(
       users: list
+          .whereType<Map>()
           .map(
-            (e) => IsometrikDirectoryUser.fromJson(e as Map<String, dynamic>),
+            (e) => IsometrikDirectoryUser.fromJson(
+              e.map((k, v) => MapEntry(k.toString(), v)),
+            ),
           )
           .toList(),
-      msg: json['msg'] as String? ?? '',
+      msg: jsonString(json['msg']) ?? '',
     );
   }
 
@@ -70,12 +79,12 @@ class IsometrikCallMember {
 
   factory IsometrikCallMember.fromJson(Map<String, dynamic> json) {
     return IsometrikCallMember(
-      memberName: json['memberName'] as String?,
-      memberIdentifier: json['memberIdentifier'] as String?,
-      memberId: json['memberId'] as String?,
-      isPublishing: json['isPublishing'] as bool?,
-      isAdmin: json['isAdmin'] as bool?,
-      memberProfileImageUrl: json['memberProfileImageUrl'] as String?,
+      memberName: jsonString(json['memberName']),
+      memberIdentifier: jsonString(json['memberIdentifier']),
+      memberId: jsonString(json['memberId']),
+      isPublishing: jsonBool(json['isPublishing']),
+      isAdmin: jsonBool(json['isAdmin']),
+      memberProfileImageUrl: jsonString(json['memberProfileImageUrl']),
     );
   }
 
@@ -100,9 +109,9 @@ class IsometrikAuthSession {
 
   factory IsometrikAuthSession.fromJson(Map<String, dynamic> json) {
     return IsometrikAuthSession(
-      userToken: json['userToken'] as String? ?? '',
-      userId: json['userId'] as String? ?? '',
-      msg: json['msg'] as String? ?? '',
+      userToken: jsonString(json['userToken']) ?? '',
+      userId: jsonString(json['userId']) ?? '',
+      msg: jsonString(json['msg']) ?? '',
     );
   }
 

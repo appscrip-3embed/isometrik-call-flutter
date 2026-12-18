@@ -34,8 +34,11 @@ final class IsometrikHttpError extends IsometrikApiError {
 }
 
 final class IsometrikServerMessageError extends IsometrikApiError {
-  const IsometrikServerMessageError(this.message);
+  const IsometrikServerMessageError(this.message, {this.statusCode});
   final String message;
+
+  /// HTTP status of the failed response, when the error came from one.
+  final int? statusCode;
 }
 
 /// Result type used across repositories (Dart 3 sealed style).

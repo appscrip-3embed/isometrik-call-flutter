@@ -260,6 +260,31 @@ class IsometrikCallSdk {
   final StreamController<IsometrikCallLogEntry> _callLogController =
       StreamController<IsometrikCallLogEntry>.broadcast();
 
+  final StreamController<IsometrikApiError> _sessionExpiredController =
+      StreamController<IsometrikApiError>.broadcast();
+  bool _sessionExpiredNotified = false;
+
+  /// Fires once per session when a request made with the user's token
+  /// returns 401 (the token expired or was revoked). Log the user in again
+  /// and call [updateUserSession]; that re-arms it. Same as the web SDK's
+  /// `sessionExpired` event.
+  Stream<IsometrikApiError> get sessionExpired =>
+      _sessionExpiredController.stream;
+
+  /// Test hook: behave as if a request with the user's token returned 401.
+  @visibleForTesting
+  void debugReportUnauthorized(IsometrikApiError error) =>
+      _onUnauthorized(error);
+
+  void _onUnauthorized(IsometrikApiError error) {
+    if (_sessionExpiredNotified || !session.hasSession) return;
+    _sessionExpiredNotified = true;
+    IsometrikLog.w(_tag, 'session expired (401)', error);
+    if (!_sessionExpiredController.isClosed) {
+      _sessionExpiredController.add(error);
+    }
+  }
+
   /// One entry per finished call — outgoing and incoming, answered or not
   /// (missed, declined, cancelled, no answer, answered elsewhere). Persist
   /// them to show a call history.
@@ -760,6 +785,7 @@ class IsometrikCallSdk {
       debugLog: apiDebugLog,
       debugLogFullSecrets: apiDebugLogIncludeSecrets,
       timeout: configuration.httpTimeout,
+      onUnauthorized: _onUnauthorized,
     );
     _meetings = IsometrikMeetingRepository(_http!);
     _auth = IsometrikAuthRepository(_http!);
@@ -829,6 +855,7 @@ class IsometrikCallSdk {
     required String userToken,
   }) async {
     session.updateSession(userId: userId, userToken: userToken);
+    _sessionExpiredNotified = false;
     meetingRouterContext.currentUserId = userId;
     await _invokeNativeBridgeIgnoringMissingPlugin(
       () => native.updateUserSession(userId: userId, userToken: userToken),
@@ -1851,6 +1878,9 @@ class IsometrikCallSdk {
 
   /// Logout: invalidate PushKit token on server, disconnect MQTT, clear session.
   Future<void> logout() async {
+    // Requests sent while logging out (push token removal) may 401 with an
+    // old token; that is not a session expiry the host should react to.
+    _sessionExpiredNotified = true;
     detachMeetingRouter();
     meetingRouterContext.reset();
     await disconnectMqtt();
@@ -2881,6 +2911,7 @@ class IsometrikCallSdk {
     await mqtt.dispose();
     _http?.close();
     await _callLogController.close();
+    await _sessionExpiredController.close();
   }
 }
 
