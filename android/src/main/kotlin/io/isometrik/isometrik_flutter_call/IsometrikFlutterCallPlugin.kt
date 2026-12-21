@@ -24,6 +24,8 @@ import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.util.Log
+import org.json.JSONArray
+import org.json.JSONObject
 import android.view.WindowManager
 import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationCompat
@@ -94,6 +96,7 @@ class IsometrikFlutterCallPlugin :
 
         /** App-private storage of the ringing call's Accept token (survives a process restart). */
         private const val prefsName = "io.isometrik.isometrik_flutter_call"
+        private const val pendingIncomingMetadataPrefix = "pending_incoming_metadata:"
         private const val acceptTokenKey = "acceptToken"
         private const val decisionAccept = "accept"
         private const val decisionReject = "reject"
@@ -316,7 +319,86 @@ class IsometrikFlutterCallPlugin :
                 // No ringing call: no Accept may act any more.
                 context?.let { clearAcceptToken(it) }
             }
+            if (callId != null) {
+                context?.let { clearPersistedIncomingMetadata(it, callId) }
+            }
             syncLockScreen()
+        }
+
+        private fun persistIncomingMetadata(
+            context: Context,
+            callId: String,
+            metadata: Map<String, Any?>,
+        ) {
+            val json = mapToJsonString(metadata) ?: return
+            context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+                .edit()
+                .putString("$pendingIncomingMetadataPrefix$callId", json)
+                .apply()
+        }
+
+        private fun loadPersistedIncomingMetadata(
+            context: Context,
+            callId: String,
+        ): Map<String, Any?> {
+            val raw = context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+                .getString("$pendingIncomingMetadataPrefix$callId", null)
+                ?: return emptyMap()
+            return jsonStringToMap(raw)
+        }
+
+        private fun clearPersistedIncomingMetadata(context: Context, callId: String) {
+            context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+                .edit()
+                .remove("$pendingIncomingMetadataPrefix$callId")
+                .apply()
+        }
+
+        private fun mapToJsonString(map: Map<String, Any?>): String? = try {
+            jsonMap(map).toString()
+        } catch (t: Throwable) {
+            Log.w(logTag, "mapToJsonString failed", t)
+            null
+        }
+
+        private fun jsonMap(map: Map<*, *>): JSONObject {
+            val o = JSONObject()
+            for ((k, v) in map) {
+                if (k != null) o.put(k.toString(), jsonCompatible(v))
+            }
+            return o
+        }
+
+        private fun jsonCompatible(v: Any?): Any? = when (v) {
+            null -> JSONObject.NULL
+            is Map<*, *> -> jsonMap(v)
+            is List<*> -> JSONArray().also { arr ->
+                for (item in v) arr.put(jsonCompatible(item))
+            }
+            else -> v
+        }
+
+        private fun jsonStringToMap(json: String): Map<String, Any?> = try {
+            jsonObjectToMap(JSONObject(json))
+        } catch (_: Throwable) {
+            emptyMap()
+        }
+
+        private fun jsonObjectToMap(obj: JSONObject): Map<String, Any?> {
+            val out = linkedMapOf<String, Any?>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                out[k] = jsonValue(obj.get(k))
+            }
+            return out
+        }
+
+        private fun jsonValue(v: Any?): Any? = when (v) {
+            null, JSONObject.NULL -> null
+            is JSONObject -> jsonObjectToMap(v)
+            is JSONArray -> List(v.length()) { i -> jsonValue(v.get(i)) }
+            else -> v
         }
 
         /** Value Android returned for every device on some 2.2 builds; never an identity. */
@@ -351,10 +433,13 @@ class IsometrikFlutterCallPlugin :
         ) {
             val id = callId?.takeIf { it.isNotBlank() } ?: ringingCallId ?: activeCallId ?: return
             val known = id == ringingCallId || id == activeCallId
+            val restoredMetadata =
+                if (known) incomingMetadata
+                else loadPersistedIncomingMetadata(context, id)
             val payload = mapOf(
                 "callId" to id,
                 "meetingId" to id,
-                "metadata" to if (known) incomingMetadata else emptyMap<String, Any?>(),
+                "metadata" to restoredMetadata,
                 "callerName" to (callerName ?: incomingCallerName.takeIf { known }),
                 "hasVideo" to (hasVideo ?: (known && incomingHasVideo)),
             )
@@ -532,6 +617,11 @@ class IsometrikFlutterCallPlugin :
                 result.success(null)
             }
             "setMute" -> handleSetMute(call, result)
+            "enterCallAudioMode" -> {
+                val speaker = call.argument<Boolean>("speaker") ?: false
+                enterCallAudioMode(speaker)
+                result.success(null)
+            }
             "setSpeaker" -> handleSetSpeaker(call, result)
             "getAudioRoutes" -> result.success(buildAudioRoutes())
             "setAudioRoute" -> handleSetAudioRoute(call, result)
@@ -635,7 +725,10 @@ class IsometrikFlutterCallPlugin :
         incomingCallerName = incomingDisplayName
         incomingHasVideo = hasVideo
         incomingMetadata = metadata + mapOf("meetingId" to callId)
-        applicationContext?.let { newAcceptToken(it) }
+        applicationContext?.let { ctx ->
+            newAcceptToken(ctx)
+            persistIncomingMetadata(ctx, callId, incomingMetadata)
+        }
         startIncomingRingtone()
         showIncomingCallNotificationOrRequestPermission()
         syncLockScreen()
@@ -908,6 +1001,46 @@ class IsometrikFlutterCallPlugin :
 
     // endregion
 
+    /**
+     * After an incoming ringtone, put the phone in communication mode so remote
+     * call audio can play. Called only after LiveKit has started, so AudioSwitch
+     * has already saved the mode to restore. Routing stays with LiveKit and
+     * [handleSetAudioRoute]: a headset or Bluetooth device is left selected.
+     */
+    private fun enterCallAudioMode(speaker: Boolean) {
+        val am = audioManager() ?: return
+        try {
+            am.mode = AudioManager.MODE_IN_COMMUNICATION
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val devices = am.availableCommunicationDevices
+                val headset = devices.firstOrNull {
+                    val id = routeIdForDeviceType(it.type)
+                    id == "bluetooth" || id == "wired-headset"
+                }
+                val current = am.communicationDevice
+                val currentRoute = current?.let { routeIdForDeviceType(it.type) }
+                val target = when {
+                    currentRoute == "bluetooth" || currentRoute == "wired-headset" -> current
+                    headset != null && !speaker -> headset
+                    speaker -> devices.firstOrNull {
+                        it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                    }
+                    else -> devices.firstOrNull {
+                        it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+                    }
+                }
+                if (target != null && current?.id != target.id) {
+                    am.setCommunicationDevice(target)
+                }
+            } else if (speaker) {
+                @Suppress("DEPRECATION")
+                am.isSpeakerphoneOn = true
+            }
+        } catch (t: Throwable) {
+            Log.w(logTag, "enterCallAudioMode failed", t)
+        }
+    }
+
     private fun handleSetSpeaker(call: MethodCall, result: Result) {
         val isSpeakerOn = call.argument<Boolean>("isSpeakerOn") ?: false
         // A plain speaker / earpiece toggle replaces any route picked from the menu.
@@ -1132,12 +1265,9 @@ class IsometrikFlutterCallPlugin :
             builder.setSilent(true)
         } else {
             builder.setFullScreenIntent(launchActivityPendingIntent ?: acceptPendingIntent, true)
-            if (ringtoneUri != null) {
-                builder.setSound(ringtoneUri)
-            } else {
-                // Pre-O fallback when no explicit URI is available.
-                builder.setDefaults(android.app.Notification.DEFAULT_SOUND)
-            }
+            // [startIncomingRingtone] already loops the ringtone; notification
+            // sound here doubles up with the same tone on many devices.
+            builder.setSilent(true)
         }
 
         builder.addAction(
@@ -1242,19 +1372,10 @@ class IsometrikFlutterCallPlugin :
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
         val existing = manager.getNotificationChannel(notificationChannelId)
-        val desiredUri = resolveIncomingRingtoneUri()
-
-        // If channel exists but sound differs from what we want, recreate it so
-        // Android doesn't keep the old sound configuration.
+        // Recreate once when an older build used channel sound (double ring).
         if (existing != null) {
-            val currentUri = existing.sound
-            if (desiredUri != null) {
-                if (currentUri == desiredUri) return
-                manager.deleteNotificationChannel(notificationChannelId)
-            } else {
-                // No desired sound URI (unexpected). Keep existing channel to avoid churn.
-                return
-            }
+            if (existing.sound == null) return
+            manager.deleteNotificationChannel(notificationChannelId)
         }
 
         val channel = NotificationChannel(
@@ -1265,12 +1386,8 @@ class IsometrikFlutterCallPlugin :
             lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
             setShowBadge(false)
             enableVibration(true)
-            val attrs =
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                    .build()
-            setSound(desiredUri, attrs)
+            // Ring audio comes from [startIncomingRingtone], not the channel.
+            setSound(null, null)
         }
         manager.createNotificationChannel(channel)
     }

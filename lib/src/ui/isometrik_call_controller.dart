@@ -1367,7 +1367,11 @@ class IsometrikCallController extends ChangeNotifier {
         notifyListeners();
         await _syncLocalMediaState();
         await _syncLocalAudioState(syncNativeMute: true);
-        unawaited(refreshAudioRoutes());
+        if (defaultTargetPlatform == TargetPlatform.android) {
+          await _syncAndroidVoiceAudioAfterConnect();
+        } else {
+          unawaited(refreshAudioRoutes());
+        }
         // Also a 1:1 this user was added to: the room already holds both.
         if (isMultiParty) unawaited(fetchMeetingMembers());
         if (defaultTargetPlatform == TargetPlatform.iOS) {
@@ -1639,6 +1643,21 @@ class IsometrikCallController extends ChangeNotifier {
     } finally {
       _muteToggleInProgress = false;
       notifyListeners();
+    }
+  }
+
+  /// After an incoming ring (notification / lock screen), remote audio can stay
+  /// silent until communication mode and the earpiece or speaker route are set.
+  Future<void> _syncAndroidVoiceAudioAfterConnect() async {
+    if (defaultTargetPlatform != TargetPlatform.android) return;
+    try {
+      await _stopTone(restoreAudioMode: false);
+      final preferSpeaker = hasVideo || _speaker;
+      await sdk.native.enterCallAudioMode(speaker: preferSpeaker);
+      await refreshAudioRoutes();
+      await _applySpeakerRoute();
+    } catch (e) {
+      IsometrikLog.w(_tag, '_syncAndroidVoiceAudioAfterConnect: $e');
     }
   }
 

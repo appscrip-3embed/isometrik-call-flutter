@@ -31,6 +31,11 @@ class IsometrikMqttService {
 
   bool hasConnected = false;
 
+  /// Whether the broker socket is up (stricter than [hasConnected], which can
+  /// stay true after the OS drops the connection in the background).
+  bool get isBrokerConnected =>
+      _client?.connectionStatus?.state == MqttConnectionState.connected;
+
   /// Swift: `connect(clientId:)` uses `clientId + deviceId` as MQTT client id.
   Future<void> connect({
     required IsometrikCallConfiguration configuration,
@@ -55,7 +60,14 @@ class IsometrikMqttService {
     client.autoReconnect = true;
     client.resubscribeOnAutoReconnect = true;
     client.onAutoReconnect = () => IsometrikLog.i(_tag, 'auto-reconnecting');
-    client.onAutoReconnected = () => IsometrikLog.i(_tag, 'auto-reconnected');
+    client.onAutoReconnected = () {
+      hasConnected = true;
+      IsometrikLog.i(_tag, 'auto-reconnected');
+    };
+    client.onDisconnected = () {
+      hasConnected = false;
+      IsometrikLog.i(_tag, 'disconnected');
+    };
 
     _client = client;
 

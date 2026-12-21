@@ -62,7 +62,16 @@ Kept in step with the web SDK (`isometrik-call-sdk-web` 0.5.0); see
 * **Audio mode** — answering no longer sets `MODE_IN_COMMUNICATION` before
   LiveKit starts. flutter_webrtc's AudioSwitch saved that forced mode as the
   one to restore, so the phone stayed in call mode after every answered call.
-  AudioSwitch now owns the mode end to end.
+  After media connects, Android enters communication mode so remote audio
+  plays following a notification or lock-screen answer. A connected headset
+  or Bluetooth route is left in place.
+* **Incoming metadata** — the ringing call's meeting payload is stored so
+  Accept still has it after the process is restarted.
+* **Ringtone** — the incoming notification is silent because the plugin
+  already loops the ringtone; the two together rang twice on many phones.
+* **Group detection** — a 1:1 call whose `meetingDescription` is a caller or
+  chat name is no longer treated as a group when the payload has two members.
+* **MQTT** — `hasConnected` follows broker disconnect and auto-reconnect.
 * **Diagnostics** — logcat warns (tag `IsometrikFlutterCall`) when an incoming
   call cannot alert fully: notifications off, the incoming channel lowered,
   or full-screen intents not allowed (Android 14+).

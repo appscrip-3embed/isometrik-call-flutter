@@ -39,7 +39,21 @@ void main() {
       expect(m.groupTitle, isNull);
     });
 
-    test('audio call with a group title is a group', () {
+    test('audio call with a group title but at most two members is 1:1', () {
+      final m = IsometrikMeeting(
+        customType: 'AudioCall',
+        audioOnly: true,
+        meetingDescription: 'Sales Team',
+        members: <IsometrikCallMember>[
+          IsometrikCallMember(memberId: 'a'),
+          IsometrikCallMember(memberId: 'b'),
+        ],
+      );
+      expect(m.isGroupMeeting, isFalse);
+      expect(m.groupTitle, 'Sales Team');
+    });
+
+    test('titled audio call with no members yet is a group', () {
       const m = IsometrikMeeting(
         customType: 'AudioCall',
         audioOnly: true,
@@ -47,6 +61,20 @@ void main() {
       );
       expect(m.isGroupMeeting, isTrue);
       expect(m.groupTitle, 'Sales Team');
+    });
+
+    test('audio call with more than two members is a group', () {
+      final m = IsometrikMeeting(
+        customType: 'AudioCall',
+        audioOnly: true,
+        meetingDescription: 'Sales Team',
+        members: <IsometrikCallMember>[
+          IsometrikCallMember(memberId: 'a'),
+          IsometrikCallMember(memberId: 'b'),
+          IsometrikCallMember(memberId: 'c'),
+        ],
+      );
+      expect(m.isGroupMeeting, isTrue);
     });
 
     test('GroupCall type is a group', () {

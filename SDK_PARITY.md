@@ -96,7 +96,7 @@ Last audit: 2026-12-18, after Phase 3 (web 0.5.0, Flutter 1.0.0 + Unreleased).
 | Camera flip | ✅ `switchCamera` (phones: facing mode; desktop: next camera) | ✅ `flipCamera` |
 | Connect to a backend-provisioned meeting, `publishingAlreadyStarted` | ✅ `connectToMeeting` | ✅ `connectCall` |
 | Stop publishing, stay a member | ✅ `leaveCall({ keepMembership })` | ✅ `endCall(keepMembership:)` |
-| Group detection and naming: `customType` GroupCall, a title (`meetingDescription` other than `NA`) or > 2 members; name = title, then member names, then "Group call" | ✅ `isGroupMeeting`, `groupTitle` | ✅ |
+| Group detection and naming: `customType` GroupCall, > 2 members, or a title (`meetingDescription` other than `NA`) when the member list is missing; a title with two members stays 1:1; name = title, then member names, then "Group call" | ✅ `isGroupMeeting`, `groupTitle` | ✅ |
 | `meetingImageUrl` on create (blank → default image) | ✅ | ✅ |
 
 ## Configuration

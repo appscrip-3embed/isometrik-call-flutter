@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import '../../isometrik_flutter_call_platform_interface.dart';
@@ -211,6 +212,19 @@ class IsometrikFlutterCall {
 
   Future<void> setSpeaker(bool isSpeakerOn) {
     return IsometrikFlutterCallPlatform.instance.setSpeaker(isSpeakerOn);
+  }
+
+  /// Android only: in-call audio mode after notification / lock-screen accept.
+  Future<void> enterCallAudioMode({required bool speaker}) {
+    if (defaultTargetPlatform != TargetPlatform.android) {
+      return Future.value();
+    }
+    return _bestEffort(
+      'enterCallAudioMode',
+      () => IsometrikFlutterCallPlatform.instance.enterCallAudioMode(
+        speaker: speaker,
+      ),
+    );
   }
 
   /// Audio outputs available now. Empty when the platform can't list them.

@@ -127,6 +127,13 @@ class MethodChannelIsometrikFlutterCall extends IsometrikFlutterCallPlatform {
   }
 
   @override
+  Future<void> enterCallAudioMode({required bool speaker}) async {
+    await methodChannel.invokeMethod<void>('enterCallAudioMode', {
+      'speaker': speaker,
+    });
+  }
+
+  @override
   Future<List<Map<Object?, Object?>>> getAudioRoutes() async {
     final raw = await methodChannel.invokeMethod<List<Object?>>(
       'getAudioRoutes',

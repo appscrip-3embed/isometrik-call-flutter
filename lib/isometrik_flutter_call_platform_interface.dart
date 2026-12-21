@@ -117,6 +117,10 @@ abstract class IsometrikFlutterCallPlatform extends PlatformInterface {
     throw UnimplementedError('setSpeaker() has not been implemented.');
   }
 
+  /// Android: enter communication audio mode after an incoming call is
+  /// answered. No-op on other platforms and in tests that do not override it.
+  Future<void> enterCallAudioMode({required bool speaker}) async {}
+
   /// Audio outputs available right now (earpiece, speaker, AirPods, …).
   ///
   /// Each map has `id`, `name`, `type`

@@ -251,11 +251,17 @@ class IsometrikMeeting {
   }
 
   /// True for multi-party meetings. Audio group calls are sent as `AudioCall`,
-  /// so [callType] alone can't tell — also check the group title and members.
-  bool get isGroupMeeting =>
-      callType == IsometrikLiveCallType.groupCall ||
-      groupTitle != null ||
-      (members?.length ?? 0) > 2;
+  /// so [callType] alone can't tell. A 1:1 payload can still carry a title
+  /// (caller name, or a group-chat name) in [meetingDescription]; two members
+  /// means 1:1 even then. A title with no member list still counts as a group,
+  /// matching the web SDK.
+  bool get isGroupMeeting {
+    if (callType == IsometrikLiveCallType.groupCall) return true;
+    final count = members?.length ?? 0;
+    if (count > 2) return true;
+    if (count > 0) return false;
+    return groupTitle != null;
+  }
 
   IsometrikLiveCallType get callType {
     final raw = (customType ?? '').trim();

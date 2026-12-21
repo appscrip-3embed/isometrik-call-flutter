@@ -1711,8 +1711,15 @@ class IsometrikCallSdk {
           _pendingIncomingMeeting,
         );
         meetingRouterContext.callDetailsMeetingId = mid;
+        return;
       }
-      return;
+      // FCM/notification may have rung while Dart still held a stale incoming
+      // flag (e.g. prior ring ended without `incomingCallClosed` in this isolate).
+      IsometrikLog.w(
+        _tag,
+        'replacing stale incoming $_incomingCallId with new mid=$mid',
+      );
+      _resetRuntimeCallState(meetingId: _incomingCallId);
     }
 
     if (_reportedIncomingMeetingIds.contains(mid)) {
@@ -2224,6 +2231,20 @@ class IsometrikCallSdk {
     }
   }
 
+  /// After Android resume: clear stuck incoming flags and let the host
+  /// re-connect call MQTT (chat MQTT is separate).
+  void refreshCallSignalingOnAppResume() {
+    if (defaultTargetPlatform != TargetPlatform.android) return;
+    if (_onShowCallPage == null) return;
+    if (_isIncomingCallShown &&
+        !meetingRouterContext.nativeCallActive &&
+        (meetingRouterContext.callDetailsMeetingId == null ||
+            meetingRouterContext.callDetailsMeetingId == _incomingCallId)) {
+      _resetRuntimeCallState(meetingId: _incomingCallId);
+    }
+    _pushRinging.clear();
+  }
+
   /// Disable automatic call handling; host app resumes manual control.
   void disableAutoCallHandling() {
     _autoMqttSub?.cancel();
@@ -2646,7 +2667,15 @@ class IsometrikCallSdk {
       // User accepted via CallKit — call accept API and show call page.
       // Answered from the notification: close the in-app incoming screen.
       _clearInAppIncoming();
-      final pending = _pendingIncomingMeeting;
+      var pending = _pendingIncomingMeeting;
+      if (pending == null) {
+        final rawMeta = e.payload['metadata'];
+        if (rawMeta is Map) {
+          pending = IsometrikCallSdk.meetingFromVoipPayload(
+            Map<String, dynamic>.from(rawMeta),
+          );
+        }
+      }
       _pendingIncomingMeeting = null;
 
       // Freeze expected incoming call id so duplicate/stale events don't
@@ -2801,7 +2830,13 @@ class IsometrikCallSdk {
       final mid = e.payload['callId']?.toString().trim();
       final outcome = e.payload['outcome']?.toString();
       if (mid == null || mid.isEmpty || outcome == 'answered') return;
-      if (!_isRingingIncoming(mid)) return;
+      if (!_isRingingIncoming(mid)) {
+        if (_reportedIncomingMeetingIds.contains(mid) ||
+            _incomingCallId == mid) {
+          _resetRuntimeCallState(meetingId: mid);
+        }
+        return;
+      }
       _logUnansweredIncoming(mid, switch (outcome) {
         'declined' || 'local' => IsometrikCallEndReason.declined,
         'answeredElsewhere' => IsometrikCallEndReason.answeredElsewhere,
