@@ -3,6 +3,7 @@ package io.isometrik.isometrik_flutter_call
 import android.Manifest
 import android.app.Activity
 import android.app.ActivityManager
+import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -30,6 +31,7 @@ import android.view.WindowManager
 import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.app.Person
 import androidx.core.content.ContextCompat
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.embedding.engine.plugins.activity.ActivityAware
@@ -148,6 +150,73 @@ class IsometrikFlutterCallPlugin :
 
         /** Accept intents already acted on (an Activity can be re-created with the same intent). */
         private val handledAcceptKeys = mutableSetOf<String>()
+
+        /** Host Flutter Activity is in the resumed lifecycle state (not home / recents). */
+        private var hostActivityResumed = false
+
+        private var activityLifecycleRegistered = false
+
+        /** [Application] that registered [activityLifecycleCallbacks]. */
+        private var lifecycleHostApp: Application? = null
+
+        private val activityLifecycleCallbacks =
+            object : Application.ActivityLifecycleCallbacks {
+                override fun onActivityResumed(act: Activity) {
+                    if (livePlugins().none { it.activity === act }) return
+                    hostActivityResumed = true
+                    refreshIncomingNotificationForAllPlugins()
+                }
+
+                override fun onActivityPaused(act: Activity) {
+                    if (livePlugins().none { it.activity === act }) return
+                    hostActivityResumed = false
+                    refreshIncomingNotificationForAllPlugins()
+                }
+
+                override fun onActivityCreated(activity: Activity, savedInstanceState: android.os.Bundle?) {}
+                override fun onActivityStarted(activity: Activity) {}
+                override fun onActivityStopped(activity: Activity) {}
+                override fun onActivitySaveInstanceState(activity: Activity, outState: android.os.Bundle) {}
+                override fun onActivityDestroyed(activity: Activity) {}
+            }
+
+        private fun refreshIncomingNotificationForAllPlugins() {
+            if (ringingCallId == null) return
+            for (plugin in livePlugins()) {
+                plugin.refreshIncomingNotificationIfRinging()
+            }
+        }
+
+        private fun ensureActivityLifecycleCallbacks(app: Application) {
+            if (activityLifecycleRegistered) return
+            app.registerActivityLifecycleCallbacks(activityLifecycleCallbacks)
+            lifecycleHostApp = app
+            activityLifecycleRegistered = true
+        }
+
+        private fun teardownActivityLifecycleCallbacksIfIdle() {
+            if (activityLifecycleRegistered && livePlugins().isEmpty()) {
+                lifecycleHostApp?.unregisterActivityLifecycleCallbacks(activityLifecycleCallbacks)
+                lifecycleHostApp = null
+                activityLifecycleRegistered = false
+                hostActivityResumed = false
+            }
+        }
+
+        /**
+         * True when Dart shows [IsometrikIncomingCallPage] and the host Activity is
+         * actually visible. On some OEMs the process stays "foreground" on the home
+         * screen — then we must still post a heads-up / full-screen call notification.
+         */
+        private fun useInAppIncomingNotification(): Boolean {
+            if (!inAppIncomingUi) return false
+            if (!hostActivityResumed) return false
+            val act = livePlugins().firstOrNull { it.activity != null }?.activity
+            if (act != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1) {
+                if (!act.hasWindowFocus()) return false
+            }
+            return isAppInForeground()
+        }
 
         // endregion
 
@@ -530,6 +599,9 @@ class IsometrikFlutterCallPlugin :
 
     override fun onAttachedToEngine(flutterPluginBinding: FlutterPlugin.FlutterPluginBinding) {
         applicationContext = flutterPluginBinding.applicationContext
+        (flutterPluginBinding.applicationContext as? Application)?.let {
+            ensureActivityLifecycleCallbacks(it)
+        }
         channel = MethodChannel(flutterPluginBinding.binaryMessenger, "isometrik_flutter_call")
         eventChannel =
             EventChannel(flutterPluginBinding.binaryMessenger, "isometrik_flutter_call/events")
@@ -571,8 +643,8 @@ class IsometrikFlutterCallPlugin :
                 inAppIncomingUi = call.argument<Boolean>("enabled") ?: false
                 // The app came to the front while a call rings (e.g. it was rung by the
                 // FCM isolate): drop the heads-up that would cover the in-app screen.
-                if (inAppIncomingUi && ringingCallId != null && ringingCallId == activeCallId &&
-                    isAppInForeground()
+                if (useInAppIncomingNotification() && ringingCallId != null &&
+                    ringingCallId == activeCallId
                 ) {
                     showIncomingCallNotification()
                 }
@@ -1184,6 +1256,11 @@ class IsometrikFlutterCallPlugin :
         }
     }
 
+    private fun refreshIncomingNotificationIfRinging() {
+        if (ringingCallId == null) return
+        showIncomingCallNotification()
+    }
+
     private fun showIncomingCallNotificationOrRequestPermission() {
         val context = applicationContext ?: return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -1223,8 +1300,12 @@ class IsometrikFlutterCallPlugin :
         // Accept opens the app's Activity directly. A broadcast that then starts the
         // Activity (a "trampoline") is blocked on Android 12+, so the app would not
         // open when it was in the background or killed.
-        val acceptPendingIntent = createAcceptPendingIntent(context, callId)
-            ?: launchActivityPendingIntent
+        val acceptPendingIntent =
+            createAcceptPendingIntent(context, callId) ?: launchActivityPendingIntent
+        if (acceptPendingIntent == null) {
+            Log.w(logTag, "No accept/launch PendingIntent for incoming $callId")
+            return
+        }
 
         val rejectIntent =
             Intent(context, IsometrikIncomingActionReceiver::class.java)
@@ -1246,7 +1327,7 @@ class IsometrikFlutterCallPlugin :
         val ringtoneUri = resolveIncomingRingtoneUri()
         // The app is in front and shows its own incoming screen: no heads-up or
         // full-screen intent on top of it. The ringtone plays either way.
-        val inApp = inAppIncomingUi && isAppInForeground()
+        val inApp = useInAppIncomingNotification()
         val builder = NotificationCompat.Builder(context, notificationChannelId)
             .setSmallIcon(android.R.drawable.sym_call_incoming)
             .setContentTitle(callKind)
@@ -1265,25 +1346,44 @@ class IsometrikFlutterCallPlugin :
             builder.setSilent(true)
         } else {
             builder.setFullScreenIntent(launchActivityPendingIntent ?: acceptPendingIntent, true)
-            // [startIncomingRingtone] already loops the ringtone; notification
-            // sound here doubles up with the same tone on many devices.
-            builder.setSilent(true)
+            // Heads-up on the home screen (Oppo/Samsung/etc.): silent notifications
+            // often stay in the status bar only. Ringtone is [startIncomingRingtone];
+            // pulse vibration so the banner appears without doubling audio.
+            builder.setSilent(false)
+            builder.setDefaults(0)
+            builder.setVibrate(longArrayOf(0, 400, 200, 400))
+            builder.setSound(null)
         }
 
-        builder.addAction(
-            NotificationCompat.Action(
-                android.R.drawable.ic_menu_close_clear_cancel,
-                strings.decline,
-                rejectPendingIntent
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val callerPerson =
+                Person.Builder()
+                    .setName(caller)
+                    .setImportant(true)
+                    .build()
+            builder.setStyle(
+                NotificationCompat.CallStyle.forIncomingCall(
+                    callerPerson,
+                    rejectPendingIntent,
+                    acceptPendingIntent,
+                )
             )
-        )
-        builder.addAction(
-            NotificationCompat.Action(
-                android.R.drawable.ic_menu_call,
-                strings.accept,
-                acceptPendingIntent
+        } else {
+            builder.addAction(
+                NotificationCompat.Action(
+                    android.R.drawable.ic_menu_close_clear_cancel,
+                    strings.decline,
+                    rejectPendingIntent
+                )
             )
-        )
+            builder.addAction(
+                NotificationCompat.Action(
+                    android.R.drawable.ic_menu_call,
+                    strings.accept,
+                    acceptPendingIntent
+                )
+            )
+        }
         if (!inApp) logIncomingAlertLimits(context)
         try {
             NotificationManagerCompat.from(context).notify(incomingNotificationId, builder.build())
@@ -1374,7 +1474,9 @@ class IsometrikFlutterCallPlugin :
         val existing = manager.getNotificationChannel(notificationChannelId)
         // Recreate once when an older build used channel sound (double ring).
         if (existing != null) {
-            if (existing.sound == null) return
+            val okSound = existing.sound == null
+            val okImportance = existing.importance >= NotificationManager.IMPORTANCE_HIGH
+            if (okSound && okImportance) return
             manager.deleteNotificationChannel(notificationChannelId)
         }
 
@@ -1523,6 +1625,7 @@ class IsometrikFlutterCallPlugin :
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         plugins.removeAll { it.get() == null || it.get() === this }
+        teardownActivityLifecycleCallbacksIfIdle()
         // Only what this engine owns stops: a background engine (FCM, WorkManager)
         // going away must not end the call the app's UI engine runs.
         if (toneOwnerRef?.get() === this) {

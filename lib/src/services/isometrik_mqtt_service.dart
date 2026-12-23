@@ -42,6 +42,15 @@ class IsometrikMqttService {
     required String userClientId,
     required String deviceId,
   }) async {
+    final existing = _client;
+    if (existing != null &&
+        isBrokerConnected &&
+        _userClientId == userClientId &&
+        _config?.mqttHost == configuration.mqttHost &&
+        _config?.mqttPort == configuration.mqttPort) {
+      IsometrikLog.i(_tag, 'connect skipped — broker already up');
+      return;
+    }
     await disconnect();
     _config = configuration;
     _userClientId = userClientId;
@@ -66,7 +75,7 @@ class IsometrikMqttService {
     };
     client.onDisconnected = () {
       hasConnected = false;
-      IsometrikLog.i(_tag, 'disconnected');
+      IsometrikLog.i(_tag, 'disconnected (autoReconnect=${client.autoReconnect})');
     };
 
     _client = client;

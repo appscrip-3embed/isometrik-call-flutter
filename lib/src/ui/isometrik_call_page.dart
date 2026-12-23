@@ -663,8 +663,10 @@ class _IsometrikCallPageState extends State<IsometrikCallPage>
   Future<bool> _onBackPressed() async {
     if (_allowNextPop) return true;
     if (_ctrl.status == IsometrikCallStatus.ended) return true;
-    final minimized = await _minimizeCallView();
-    return !minimized;
+    await _minimizeCallView();
+    // Never pop an active call route on back — that disconnects media. If
+    // minimize failed, keep the user on the in-call screen.
+    return false;
   }
 
   /// [PopScope] cannot await in [PopScope.onPopInvokedWithResult]; this mirrors

@@ -898,13 +898,43 @@ class IsometrikCallSdk {
 
   /// Swift `ISMMQTTManager.shared.connect(clientId:)` — `clientId` is the **user id**.
   Future<void> connectMqtt() async {
+    if (mqtt.isBrokerConnected) return;
+    final inFlight = _mqttConnectInFlight;
+    if (inFlight != null) return inFlight;
+    final last = _lastMqttConnectAttempt;
+    if (last != null &&
+        DateTime.now().difference(last) < _mqttConnectMinSpacing) {
+      return;
+    }
+    _lastMqttConnectAttempt = DateTime.now();
+    final future = _connectMqttNow();
+    _mqttConnectInFlight = future;
+    try {
+      await future;
+    } finally {
+      if (identical(_mqttConnectInFlight, future)) {
+        _mqttConnectInFlight = null;
+      }
+    }
+  }
+
+  static const Duration _mqttConnectMinSpacing = Duration(seconds: 3);
+  Future<void>? _mqttConnectInFlight;
+  DateTime? _lastMqttConnectAttempt;
+
+  Future<void> _connectMqttNow() async {
     final cfg = session.configuration;
     final uid = session.userId;
     final did = session.deviceId;
     if (cfg == null || uid == null || did == null) {
       throw StateError('Missing configuration, userId, or deviceId for MQTT.');
     }
-    await mqtt.connect(configuration: cfg, userClientId: uid, deviceId: did);
+    try {
+      await mqtt.connect(configuration: cfg, userClientId: uid, deviceId: did);
+    } catch (e) {
+      IsometrikLog.w(_tag, 'connectMqtt failed', e);
+      rethrow;
+    }
   }
 
   Future<void> disconnectMqtt() => mqtt.disconnect();
@@ -1017,6 +1047,35 @@ class IsometrikCallSdk {
     }
   }
 
+  /// Clears a ringing incoming call before placing a new outgoing one so the
+  /// callee does not see a second ring (e.g. iOS dismissed CallKit without
+  /// declining, then tapped call again in chat).
+  Future<void> _declineRingingIncomingBeforeNewOutgoing() async {
+    final mid =
+        _incomingCallId?.trim() ??
+        meetingRouterContext.callDetailsMeetingId?.trim();
+    if (mid == null || mid.isEmpty) return;
+    if (_lastIncomingCallAnsweredMeetingId == mid) return;
+    if (meetingRouterContext.outgoingCallPending &&
+        meetingRouterContext.callDetailsMeetingId?.trim() == mid) {
+      return;
+    }
+    final dartRinging = _isIncomingCallShown || _isRingingIncoming(mid);
+    final nativeRinging =
+        meetingRouterContext.nativeCallActive &&
+        meetingRouterContext.uiMeetingId == null;
+    if (!dartRinging && !nativeRinging) return;
+    IsometrikLog.i(_tag, 'declining ringing incoming $mid before new outgoing');
+    await rejectCallOnce(mid);
+    try {
+      await native.endCurrentCall(
+        callId: mid,
+        reason: IsometrikNativeEndReason.remoteEnded,
+      );
+    } catch (_) {}
+    _resetRuntimeCallState(meetingId: mid);
+  }
+
   /// Full outgoing flow: `createMeeting` → optional CallKit outgoing → schedule no-answer hangup.
   /// CallKit is skipped when [usesNativeCallKit] is false ([IsometrikCallConfiguration.usePushKit]).
   /// Mirrors Swift `ISMCallManager.createCall(callUser:conversationId:callType:)`.
@@ -1046,7 +1105,12 @@ class IsometrikCallSdk {
         ),
       );
     }
-    final allowed = await _canMakeOutgoingNativeCall();
+    await _declineRingingIncomingBeforeNewOutgoing();
+    var allowed = await _canMakeOutgoingNativeCall();
+    if (!allowed && _isIncomingCallShown) {
+      await _declineRingingIncomingBeforeNewOutgoing();
+      allowed = await _canMakeOutgoingNativeCall();
+    }
     if (!allowed) {
       return const IsometrikFailure(
         IsometrikServerMessageError('Already on another call.'),
@@ -1121,7 +1185,12 @@ class IsometrikCallSdk {
         ),
       );
     }
-    final allowed = await _canMakeOutgoingNativeCall();
+    await _declineRingingIncomingBeforeNewOutgoing();
+    var allowed = await _canMakeOutgoingNativeCall();
+    if (!allowed && _isIncomingCallShown) {
+      await _declineRingingIncomingBeforeNewOutgoing();
+      allowed = await _canMakeOutgoingNativeCall();
+    }
     if (!allowed) {
       return const IsometrikFailure(
         IsometrikServerMessageError('Already on another call.'),
