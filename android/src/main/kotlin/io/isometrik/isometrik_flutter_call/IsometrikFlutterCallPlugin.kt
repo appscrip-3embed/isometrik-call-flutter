@@ -21,6 +21,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -89,6 +90,7 @@ class IsometrikFlutterCallPlugin :
         private const val incomingNotificationId = 48120
         private const val actionAccept = "io.isometrik.isometrik_flutter_call.ACTION_ACCEPT_INCOMING"
         private const val actionReject = "io.isometrik.isometrik_flutter_call.ACTION_REJECT_INCOMING"
+        private const val actionOpenIncoming = "io.isometrik.isometrik_flutter_call.ACTION_OPEN_INCOMING"
         private const val extraDecision = "decision"
         private const val extraCallId = "callId"
         private const val extraCallerName = "callerName"
@@ -134,6 +136,7 @@ class IsometrikFlutterCallPlugin :
         private var hangupRunnable: Runnable? = null
         private var incomingRingtone: Ringtone? = null
         private var incomingVibrator: Vibrator? = null
+        private var incomingWakeLock: PowerManager.WakeLock? = null
         private var incomingCallerName: String? = null
         private var incomingHasVideo: Boolean = false
         private var incomingMetadata: Map<String, Any?> = emptyMap()
@@ -354,6 +357,33 @@ class IsometrikFlutterCallPlugin :
             }
         }
 
+        private fun acquireIncomingWakeLock(context: Context) {
+            if (incomingWakeLock?.isHeld == true) return
+            try {
+                val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+                @Suppress("DEPRECATION")
+                val lock = pm.newWakeLock(
+                    PowerManager.SCREEN_BRIGHT_WAKE_LOCK or
+                        PowerManager.ACQUIRE_CAUSES_WAKEUP or
+                        PowerManager.ON_AFTER_RELEASE,
+                    "isometrik:incoming_call",
+                )
+                lock.acquire(60_000L)
+                incomingWakeLock = lock
+            } catch (t: Throwable) {
+                Log.w(logTag, "Could not wake the screen for an incoming call", t)
+            }
+        }
+
+        private fun releaseIncomingWakeLock() {
+            try {
+                incomingWakeLock?.let { if (it.isHeld) it.release() }
+            } catch (_: Throwable) {
+            } finally {
+                incomingWakeLock = null
+            }
+        }
+
         private fun cancelIncomingCallNotification(context: Context) {
             try {
                 NotificationManagerCompat.from(context).cancel(incomingNotificationId)
@@ -381,7 +411,11 @@ class IsometrikFlutterCallPlugin :
         private fun clearRinging(context: Context?, callId: String?) {
             cancelScheduledHangup()
             stopIncomingRingtone()
-            context?.let { cancelIncomingCallNotification(it) }
+            releaseIncomingWakeLock()
+            context?.let {
+                IsometrikIncomingCallService.stop(it)
+                cancelIncomingCallNotification(it)
+            }
             if (callId == null || callId == ringingCallId) {
                 ringingCallId = null
                 ringReporterRef = null
@@ -802,6 +836,7 @@ class IsometrikFlutterCallPlugin :
             persistIncomingMetadata(ctx, callId, incomingMetadata)
         }
         startIncomingRingtone()
+        applicationContext?.let { acquireIncomingWakeLock(it) }
         showIncomingCallNotificationOrRequestPermission()
         syncLockScreen()
         // Safety net unless given: Dart normally replaces it with the configured time.
@@ -1295,15 +1330,13 @@ class IsometrikFlutterCallPlugin :
         val callId = activeCallId ?: return
 
         ensureIncomingChannel(context)
-        val launchActivityPendingIntent = createLaunchActivityPendingIntent(context)
-
-        // Accept opens the app's Activity directly. A broadcast that then starts the
-        // Activity (a "trampoline") is blocked on Android 12+, so the app would not
-        // open when it was in the background or killed.
+        // Tap / full-screen opens the incoming screen. It must not Answer:
+        // unlocking after a tap used to accept the call before the user chose.
+        val openPendingIntent = createOpenIncomingPendingIntent(context, callId)
         val acceptPendingIntent =
-            createAcceptPendingIntent(context, callId) ?: launchActivityPendingIntent
-        if (acceptPendingIntent == null) {
-            Log.w(logTag, "No accept/launch PendingIntent for incoming $callId")
+            createAcceptPendingIntent(context, callId) ?: openPendingIntent
+        if (acceptPendingIntent == null || openPendingIntent == null) {
+            Log.w(logTag, "No accept/open PendingIntent for incoming $callId")
             return
         }
 
@@ -1340,12 +1373,12 @@ class IsometrikFlutterCallPlugin :
             // Must alert on every incoming notification update.
             // Using a fixed notification id would otherwise suppress the sound.
             .setOnlyAlertOnce(false)
-            .setContentIntent(acceptPendingIntent)
+            .setContentIntent(openPendingIntent)
 
         if (inApp) {
             builder.setSilent(true)
         } else {
-            builder.setFullScreenIntent(launchActivityPendingIntent ?: acceptPendingIntent, true)
+            builder.setFullScreenIntent(openPendingIntent, true)
             // Heads-up on the home screen (Oppo/Samsung/etc.): silent notifications
             // often stay in the status bar only. Ringtone is [startIncomingRingtone];
             // pulse vibration so the banner appears without doubling audio.
@@ -1385,8 +1418,15 @@ class IsometrikFlutterCallPlugin :
             )
         }
         if (!inApp) logIncomingAlertLimits(context)
+        val notification = builder.build()
         try {
-            NotificationManagerCompat.from(context).notify(incomingNotificationId, builder.build())
+            if (inApp) {
+                IsometrikIncomingCallService.stop(context)
+            } else if (IsometrikIncomingCallService.start(context, notification)) {
+                Log.d(logTag, "Incoming foreground service started for $callId")
+            }
+            // Always post: startForeground can still fail after start() returns.
+            NotificationManagerCompat.from(context).notify(incomingNotificationId, notification)
             Log.d(logTag, "Incoming notification posted for $callId (inApp=$inApp)")
         } catch (e: Throwable) {
             // Never crash host app from notification posting.
@@ -1449,16 +1489,19 @@ class IsometrikFlutterCallPlugin :
         )
     }
 
-    private fun createLaunchActivityPendingIntent(context: Context): PendingIntent? {
+    private fun createOpenIncomingPendingIntent(context: Context, callId: String): PendingIntent? {
         val launchIntent = context.packageManager.getLaunchIntentForPackage(context.packageName) ?: return null
+        launchIntent.action = actionOpenIncoming
         launchIntent.addFlags(
             Intent.FLAG_ACTIVITY_NEW_TASK or
                 Intent.FLAG_ACTIVITY_SINGLE_TOP or
                 Intent.FLAG_ACTIVITY_CLEAR_TOP
         )
+        launchIntent.putExtra(extraCallId, callId)
+        launchIntent.putExtra(extraPostedAt, System.currentTimeMillis())
         return PendingIntent.getActivity(
             context,
-            103,
+            103 + (callId.hashCode().absoluteValue % 900),
             launchIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
@@ -1683,6 +1726,7 @@ class IsometrikFlutterCallPlugin :
         if (ringing != null && ringReporterRef?.get() !== this) emitEvent(adoptionEvent(ringing))
         // ... and the Accept that opened it.
         handleAcceptIntent(binding.activity.intent)
+        handleOpenIncomingIntent(binding.activity.intent)
     }
 
     private fun bindActivity(binding: ActivityPluginBinding) {
@@ -1710,8 +1754,41 @@ class IsometrikFlutterCallPlugin :
         bindActivity(binding)
     }
 
-    /** Accept tapped while the app's Activity already exists. */
-    override fun onNewIntent(intent: Intent): Boolean = handleAcceptIntent(intent)
+    /** Accept or open tapped while the app's Activity already exists. */
+    override fun onNewIntent(intent: Intent): Boolean {
+        val accepted = handleAcceptIntent(intent)
+        val opened = handleOpenIncomingIntent(intent)
+        return accepted || opened
+    }
+
+    /** Notification tap / full-screen: show the incoming screen, do not Answer. */
+    private fun handleOpenIncomingIntent(intent: Intent?): Boolean {
+        if (intent?.action != actionOpenIncoming) return false
+        val context = applicationContext ?: activity ?: return false
+        val callId = intent.getStringExtra(extraCallId)?.takeIf { it.isNotBlank() }
+            ?: ringingCallId
+            ?: return false
+        if (ringingCallId == null) {
+            val postedAt = intent.getLongExtra(extraPostedAt, 0L)
+            val stale = postedAt > 0L &&
+                System.currentTimeMillis() - postedAt > maxAcceptAgeMillis
+            val metadata = loadPersistedIncomingMetadata(context, callId)
+            if (stale || metadata.isEmpty()) return false
+            ringingCallId = callId
+            activeCallId = callId
+            incomingMetadata = metadata
+            incomingCallerName = metadata["callerName"]?.toString() ?: incomingCallerName
+            incomingHasVideo = metadata["hasVideo"] as? Boolean ?: incomingHasVideo
+            acquireIncomingWakeLock(context)
+            startIncomingRingtone()
+            showIncomingCallNotification()
+            syncLockScreen()
+        } else if (incomingMetadata.isEmpty()) {
+            incomingMetadata = loadPersistedIncomingMetadata(context, callId)
+        }
+        emitEvent(adoptionEvent(callId))
+        return true
+    }
 
     /** Accept on the incoming notification opened the Activity with this intent. */
     private fun handleAcceptIntent(intent: Intent?): Boolean {

@@ -13,6 +13,10 @@
   <!-- Communication audio mode when a call is answered from the notification. -->
   <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+  <!-- Incoming ring while the app is backgrounded or killed (Android 14+). -->
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SHORT_SERVICE" />
+  <!-- Wake a locked phone for an incoming call. -->
+  <uses-permission android:name="android.permission.WAKE_LOCK" />
   <!-- Screen share: Android 14+ requires a running mediaProjection foreground service. -->
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
   <!-- Ongoing call / screen share in the background: Android 11+ silences the
@@ -22,6 +26,10 @@
     <receiver
       android:name=".IsometrikIncomingActionReceiver"
       android:exported="false" />
+    <service
+      android:name=".IsometrikIncomingCallService"
+      android:exported="false"
+      android:foregroundServiceType="shortService" />
     <service
       android:name=".IsometrikOngoingCallService"
       android:exported="false"

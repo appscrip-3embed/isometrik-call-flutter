@@ -1298,6 +1298,12 @@ class IsometrikCallController extends ChangeNotifier {
           _cameraPausedInBackground = false;
           unawaited(_syncLocalMediaState());
         }
+        // Android lock screen: the mic prompt often cannot finish until unlock.
+        if (_isAndroid &&
+            _status == IsometrikCallStatus.connecting &&
+            _liveKit.currentRoom == null) {
+          unawaited(retryPermissionFlow());
+        }
       case AppLifecycleState.inactive || AppLifecycleState.detached:
         break;
     }
@@ -1377,6 +1383,9 @@ class IsometrikCallController extends ChangeNotifier {
         if (defaultTargetPlatform == TargetPlatform.iOS) {
           // Video: one hard reset before handoff. Audio: no interruption cycle (causes glitch loop).
           await _iosRefreshNativeVoipAudio(hardReset: hasVideo);
+          // Hand off as soon as LiveKit owns the room. Waiting on startPublishing
+          // left the callee silent for several seconds after the call connected.
+          await _iosHandoffAudioToLiveKit();
         }
       } catch (e) {
         IsometrikLog.e(_tag, '[$meetingId] LiveKit connect failed', e);
@@ -1385,18 +1394,32 @@ class IsometrikCallController extends ChangeNotifier {
     if (_status == IsometrikCallStatus.ended) return;
 
     if (!publishingAlreadyStarted) {
-      try {
-        await sdk.startPublishing(meetingId: meetingId);
-      } catch (e) {
-        IsometrikLog.w(_tag, '[$meetingId] startPublishing failed', e);
-      }
+      await _startPublishingWithRetry();
     }
+  }
 
-    if (defaultTargetPlatform == TargetPlatform.iOS &&
-        token != null &&
-        token.isNotEmpty &&
-        url != null) {
-      await _iosHandoffAudioToLiveKit();
+  /// Tells the caller the call is connected. A lock-screen Answer can race
+  /// the session restore, so retry a few times before giving up.
+  Future<void> _startPublishingWithRetry() async {
+    for (var attempt = 0; attempt < 3; attempt++) {
+      if (_status == IsometrikCallStatus.ended) return;
+      try {
+        final result = await sdk.startPublishing(meetingId: meetingId);
+        if (result is IsometrikSuccess) return;
+        IsometrikLog.w(
+          _tag,
+          '[$meetingId] startPublishing failed (attempt ${attempt + 1}): $result',
+        );
+      } catch (e) {
+        IsometrikLog.w(
+          _tag,
+          '[$meetingId] startPublishing failed (attempt ${attempt + 1})',
+          e,
+        );
+      }
+      if (attempt < 2) {
+        await Future<void>.delayed(const Duration(milliseconds: 400));
+      }
     }
   }
 
