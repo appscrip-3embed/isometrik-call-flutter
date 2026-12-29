@@ -39,17 +39,28 @@ class IsometrikIncomingCallService : Service() {
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
+            isForeground = true
         } catch (e: Exception) {
             Log.w(TAG, "startForeground(incoming) failed", e)
+            isForeground = false
             stopSelf()
         }
         return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        isForeground = false
+        super.onDestroy()
     }
 
     companion object {
         private const val TAG = "IsmIncomingCall"
         internal const val NOTIFICATION_ID = 48120
         private const val EXTRA_NOTIFICATION = "notification"
+
+        /** Set after [startForeground] succeeds; used before posting CallStyle. */
+        @Volatile
+        var isForeground: Boolean = false
 
         fun start(context: Context, notification: Notification): Boolean {
             val intent = Intent(context, IsometrikIncomingCallService::class.java)
@@ -64,6 +75,7 @@ class IsometrikIncomingCallService : Service() {
         }
 
         fun stop(context: Context) {
+            isForeground = false
             context.stopService(Intent(context, IsometrikIncomingCallService::class.java))
         }
 

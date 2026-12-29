@@ -97,6 +97,7 @@ class IsometrikCallConfiguration {
     required this.appSecret,
     required this.userSecret,
     this.usePushKit = true,
+    this.preferFcmForIncomingCalls = true,
     this.apiBaseUrl = 'https://apis.isometrik.io',
     this.mqttHost = 'connections.isometrik.io',
     this.mqttPort = 2052,
@@ -130,6 +131,11 @@ class IsometrikCallConfiguration {
   /// When `false`, the SDK skips all CallKit/PushKit native calls (including MQTT-triggered
   /// incoming); use [IsometrikCallPage] from the host app for in-app call UI.
   final bool usePushKit;
+
+  /// Android: when `true` (default), MQTT `meetingCreated` does not start a
+  /// second incoming ring — FCM ([handleIncomingCallPush]) or foreground FCM
+  /// owns incoming UI, like PushKit on iOS. Chat/group policy is unchanged.
+  final bool preferFcmForIncomingCalls;
 
   /// REST base (Swift hard-coded `https://apis.isometrik.io`).
   final String apiBaseUrl;

@@ -23,12 +23,15 @@ class _FakeAndroid extends IsometrikFlutterCallPlatform
   Stream<Map<String, dynamic>> events() => nativeEvents.stream;
 
   @override
-  Future<void> reportIncomingCall({
+  Future<IsometrikReportIncomingCallResult> reportIncomingCall({
     required String callerName,
     required String callId,
     bool hasVideo = false,
     Map<String, dynamic>? metadata,
-  }) async => calls.add('incoming($callId)');
+  }) async {
+    calls.add('incoming($callId)');
+    return const IsometrikReportIncomingCallResult();
+  }
 
   @override
   Future<void> scheduleHangup({required double seconds}) async {}

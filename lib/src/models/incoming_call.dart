@@ -1,3 +1,22 @@
+/// Result of the native [reportIncomingCall] channel method.
+class IsometrikReportIncomingCallResult {
+  const IsometrikReportIncomingCallResult({
+    this.alreadyRinging = false,
+    this.skippedGroupCall = false,
+  });
+
+  final bool alreadyRinging;
+  final bool skippedGroupCall;
+
+  static IsometrikReportIncomingCallResult fromPlatform(dynamic raw) {
+    if (raw is! Map) return const IsometrikReportIncomingCallResult();
+    return IsometrikReportIncomingCallResult(
+      alreadyRinging: raw['alreadyRinging'] == true,
+      skippedGroupCall: raw['skippedGroupCall'] == true,
+    );
+  }
+}
+
 /// Ringing incoming call shown by the in-app incoming UI.
 ///
 /// Used when CallKit is off (`usePushKit: false` on iOS): the SDK has no system

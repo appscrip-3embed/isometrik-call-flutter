@@ -804,6 +804,13 @@ class IsometrikCallController extends ChangeNotifier {
     // Incoming-accepted: immediately start connecting media.
     if (_status == IsometrikCallStatus.connecting) {
       _connectAndPublish();
+    } else if (isOutgoing &&
+        isMultiParty &&
+        publishingAlreadyStarted &&
+        (_status == IsometrikCallStatus.calling ||
+            _status == IsometrikCallStatus.ringing)) {
+      // v2 group create: creator token is already publishing (web parity).
+      _connectAndPublish();
     } else if (isOutgoing && preconnectWhileRinging) {
       _preconnectOutgoing();
     }
@@ -1371,31 +1378,35 @@ class IsometrikCallController extends ChangeNotifier {
         // CallKit can mark the call muted before tracks exist — default mic on for UX.
         _muted = false;
         notifyListeners();
-        await _syncLocalMediaState();
-        await _syncLocalAudioState(syncNativeMute: true);
-        if (defaultTargetPlatform == TargetPlatform.android) {
-          await _syncAndroidVoiceAudioAfterConnect();
-        } else {
-          unawaited(refreshAudioRoutes());
+
+        // Tell the server / remote side immediately. Audio route setup used to
+        // run first and delayed REST + MQTT publishingStarted by several seconds.
+        Future<void> publishFuture = Future<void>.value();
+        if (!publishingAlreadyStarted) {
+          publishFuture = _startPublishingWithRetry();
         }
-        // Also a 1:1 this user was added to: the room already holds both.
-        if (isMultiParty) unawaited(fetchMeetingMembers());
-        if (defaultTargetPlatform == TargetPlatform.iOS) {
-          // Video: one hard reset before handoff. Audio: no interruption cycle (causes glitch loop).
-          await _iosRefreshNativeVoipAudio(hardReset: hasVideo);
-          // Hand off as soon as LiveKit owns the room. Waiting on startPublishing
-          // left the callee silent for several seconds after the call connected.
-          await _iosHandoffAudioToLiveKit();
+
+        Future<void> audioAndMedia() async {
+          await _syncLocalMediaState();
+          await _syncLocalAudioState(syncNativeMute: true);
+          if (defaultTargetPlatform == TargetPlatform.android) {
+            await _syncAndroidVoiceAudioAfterConnect();
+          } else {
+            unawaited(refreshAudioRoutes());
+          }
+          if (isMultiParty) unawaited(fetchMeetingMembers());
+          if (defaultTargetPlatform == TargetPlatform.iOS) {
+            await _iosRefreshNativeVoipAudio(hardReset: hasVideo);
+            await _iosHandoffAudioToLiveKit();
+          }
         }
+
+        await Future.wait([publishFuture, audioAndMedia()]);
       } catch (e) {
         IsometrikLog.e(_tag, '[$meetingId] LiveKit connect failed', e);
       }
     }
     if (_status == IsometrikCallStatus.ended) return;
-
-    if (!publishingAlreadyStarted) {
-      await _startPublishingWithRetry();
-    }
   }
 
   /// Tells the caller the call is connected. A lock-screen Answer can race
@@ -2579,6 +2590,11 @@ class IsometrikCallController extends ChangeNotifier {
       ..on<TrackSubscribedEvent>((e) {
         // On hold: media that arrives now stays paused too.
         if (_onHold) unawaited(_applyHoldToRemote(e.publication));
+        if (e.track is AudioTrack &&
+            defaultTargetPlatform == TargetPlatform.android) {
+          // Remote audio can stay silent until communication mode is set.
+          unawaited(_syncAndroidVoiceAudioAfterConnect());
+        }
         if (e.track is VideoTrack && !e.publication.isScreenShare) {
           _everHadVideo = true;
           unawaited(_preferSpeakerForVideo());

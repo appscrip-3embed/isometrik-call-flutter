@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import '../../isometrik_flutter_call_platform_interface.dart';
 import '../configuration/isometrik_call_configuration.dart';
 import '../models/audio_route.dart';
+import '../models/incoming_call.dart';
 import '../utils/isometrik_log.dart';
 
 /// Why the native (CallKit / notification) call ended. iOS maps it to a
@@ -127,7 +128,7 @@ class IsometrikFlutterCall {
     );
   }
 
-  Future<void> reportIncomingCall({
+  Future<IsometrikReportIncomingCallResult> reportIncomingCall({
     required String callerName,
     required String callId,
     bool hasVideo = false,

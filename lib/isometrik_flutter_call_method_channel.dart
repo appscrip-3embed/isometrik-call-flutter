@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import 'isometrik_flutter_call_platform_interface.dart';
+import 'src/models/incoming_call.dart';
 
 /// An implementation of [IsometrikFlutterCallPlatform] that uses method channels.
 class MethodChannelIsometrikFlutterCall extends IsometrikFlutterCallPlatform {
@@ -39,18 +40,19 @@ class MethodChannelIsometrikFlutterCall extends IsometrikFlutterCallPlatform {
   }
 
   @override
-  Future<void> reportIncomingCall({
+  Future<IsometrikReportIncomingCallResult> reportIncomingCall({
     required String callerName,
     required String callId,
     bool hasVideo = false,
     Map<String, dynamic>? metadata,
   }) async {
-    await methodChannel.invokeMethod<void>('reportIncomingCall', {
+    final raw = await methodChannel.invokeMethod<dynamic>('reportIncomingCall', {
       'callerName': callerName,
       'callId': callId,
       'hasVideo': hasVideo,
       'metadata': metadata ?? <String, dynamic>{},
     });
+    return IsometrikReportIncomingCallResult.fromPlatform(raw);
   }
 
   @override

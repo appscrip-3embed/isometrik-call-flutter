@@ -26,13 +26,14 @@ class _FakePlatform extends IsometrikFlutterCallPlatform
   }
 
   @override
-  Future<void> reportIncomingCall({
+  Future<IsometrikReportIncomingCallResult> reportIncomingCall({
     required String callerName,
     required String callId,
     bool hasVideo = false,
     Map<String, dynamic>? metadata,
   }) async {
     calls.add('incoming($callId)');
+    return const IsometrikReportIncomingCallResult();
   }
 
   @override

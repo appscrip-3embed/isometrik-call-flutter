@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.app.ActivityManager
 import android.app.Application
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -675,9 +676,11 @@ class IsometrikFlutterCallPlugin :
             }
             "setInAppIncomingUi" -> {
                 inAppIncomingUi = call.argument<Boolean>("enabled") ?: false
-                // The app came to the front while a call rings (e.g. it was rung by the
-                // FCM isolate): drop the heads-up that would cover the in-app screen.
-                if (useInAppIncomingNotification() && ringingCallId != null &&
+                val context = applicationContext
+                if (inAppIncomingUi && context != null && ringingCallId != null) {
+                    IsometrikIncomingCallService.stop(context)
+                    NotificationManagerCompat.from(context).cancel(incomingNotificationId)
+                } else if (useInAppIncomingNotification() && ringingCallId != null &&
                     ringingCallId == activeCallId
                 ) {
                     showIncomingCallNotification()
@@ -821,7 +824,7 @@ class IsometrikFlutterCallPlugin :
             // never restart the ringtone or re-post the notification.
             if (ringReporterRef?.get() == null) ringReporterRef = WeakReference(this)
             sendEvent("incomingCallReported", reported)
-            result.success(null)
+            result.success(mapOf("alreadyRinging" to true))
             return
         }
         activeCallId = callId
@@ -846,7 +849,7 @@ class IsometrikFlutterCallPlugin :
         for (plugin in livePlugins()) {
             if (plugin !== this && plugin.activity != null) plugin.emitEvent(adoptionEvent(callId))
         }
-        result.success(null)
+        result.success(mapOf("alreadyRinging" to false))
     }
 
     private fun handleStartOutgoingCall(call: MethodCall, result: Result) {
@@ -1330,14 +1333,83 @@ class IsometrikFlutterCallPlugin :
         val callId = activeCallId ?: return
 
         ensureIncomingChannel(context)
-        // Tap / full-screen opens the incoming screen. It must not Answer:
-        // unlocking after a tap used to accept the call before the user chose.
+        val inApp = useInAppIncomingNotification()
+        if (!inApp) logIncomingAlertLimits(context)
+
         val openPendingIntent = createOpenIncomingPendingIntent(context, callId)
         val acceptPendingIntent =
             createAcceptPendingIntent(context, callId) ?: openPendingIntent
         if (acceptPendingIntent == null || openPendingIntent == null) {
             Log.w(logTag, "No accept/open PendingIntent for incoming $callId")
             return
+        }
+
+        try {
+            if (inApp) {
+                IsometrikIncomingCallService.stop(context)
+                NotificationManagerCompat.from(context).cancel(incomingNotificationId)
+                Log.d(logTag, "Incoming in-app UI for $callId — notification suppressed")
+                return
+            }
+
+            // CallStyle (API 31+) requires an active incoming FGS or a full-screen intent.
+            // Start the FGS with a non-CallStyle notification, then upgrade when allowed.
+            val base =
+                buildIncomingCallNotification(context, callId, useCallStyle = false, inApp = false)
+            var posted = false
+            if (IsometrikIncomingCallService.start(context, base)) {
+                if (IsometrikIncomingCallService.isForeground) {
+                    Log.d(logTag, "Incoming foreground service started for $callId")
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        val styled =
+                            buildIncomingCallNotification(
+                                context,
+                                callId,
+                                useCallStyle = true,
+                                inApp = false,
+                            )
+                        try {
+                            NotificationManagerCompat.from(context)
+                                .notify(incomingNotificationId, styled)
+                            posted = true
+                            Log.d(logTag, "Incoming CallStyle notification posted for $callId")
+                        } catch (e: Throwable) {
+                            Log.w(
+                                logTag,
+                                "CallStyle notify failed for $callId; keeping FGS base notification",
+                                e,
+                            )
+                            posted = true
+                        }
+                    } else {
+                        posted = true
+                    }
+                }
+            }
+
+            if (!posted) {
+                NotificationManagerCompat.from(context).notify(incomingNotificationId, base)
+                Log.d(
+                    logTag,
+                    "Incoming fallback notification posted for $callId (fgs=${IsometrikIncomingCallService.isForeground})",
+                )
+            }
+        } catch (e: Throwable) {
+            Log.e(logTag, "Failed to post incoming notification", e)
+        }
+    }
+
+    private fun buildIncomingCallNotification(
+        context: Context,
+        callId: String,
+        useCallStyle: Boolean,
+        inApp: Boolean,
+    ): Notification {
+        val openPendingIntent = createOpenIncomingPendingIntent(context, callId)
+        val acceptPendingIntent =
+            createAcceptPendingIntent(context, callId) ?: openPendingIntent
+        if (acceptPendingIntent == null || openPendingIntent == null) {
+            throw IllegalStateException("No accept/open PendingIntent for incoming $callId")
         }
 
         val rejectIntent =
@@ -1351,44 +1423,42 @@ class IsometrikFlutterCallPlugin :
                 context,
                 2001 + (callId.hashCode().absoluteValue % 900),
                 rejectIntent,
-                PendingIntent.FLAG_CANCEL_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                PendingIntent.FLAG_CANCEL_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
 
         val strings = IsometrikNativeStrings
         val callKind = if (incomingHasVideo) strings.incomingVideoCall else strings.incomingAudioCall
         val caller = incomingCallerName ?: callKind
-        val ringtoneUri = resolveIncomingRingtoneUri()
-        // The app is in front and shows its own incoming screen: no heads-up or
-        // full-screen intent on top of it. The ringtone plays either way.
-        val inApp = useInAppIncomingNotification()
-        val builder = NotificationCompat.Builder(context, notificationChannelId)
-            .setSmallIcon(android.R.drawable.sym_call_incoming)
-            .setContentTitle(callKind)
-            .setContentText(caller)
-            .setPriority(NotificationCompat.PRIORITY_MAX)
-            .setCategory(NotificationCompat.CATEGORY_CALL)
-            .setOngoing(true)
-            .setAutoCancel(false)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            // Must alert on every incoming notification update.
-            // Using a fixed notification id would otherwise suppress the sound.
-            .setOnlyAlertOnce(false)
-            .setContentIntent(openPendingIntent)
+
+        val builder =
+            NotificationCompat.Builder(context, notificationChannelId)
+                .setSmallIcon(android.R.drawable.sym_call_incoming)
+                .setContentTitle(callKind)
+                .setContentText(caller)
+                .setPriority(NotificationCompat.PRIORITY_MAX)
+                .setCategory(NotificationCompat.CATEGORY_CALL)
+                .setOngoing(true)
+                .setAutoCancel(false)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setOnlyAlertOnce(false)
+                .setContentIntent(openPendingIntent)
 
         if (inApp) {
             builder.setSilent(true)
         } else {
             builder.setFullScreenIntent(openPendingIntent, true)
-            // Heads-up on the home screen (Oppo/Samsung/etc.): silent notifications
-            // often stay in the status bar only. Ringtone is [startIncomingRingtone];
-            // pulse vibration so the banner appears without doubling audio.
             builder.setSilent(false)
             builder.setDefaults(0)
             builder.setVibrate(longArrayOf(0, 400, 200, 400))
             builder.setSound(null)
         }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        if (
+            useCallStyle &&
+                !inApp &&
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                IsometrikIncomingCallService.isForeground
+        ) {
             val callerPerson =
                 Person.Builder()
                     .setName(caller)
@@ -1399,40 +1469,25 @@ class IsometrikFlutterCallPlugin :
                     callerPerson,
                     rejectPendingIntent,
                     acceptPendingIntent,
-                )
+                ),
             )
         } else {
             builder.addAction(
                 NotificationCompat.Action(
                     android.R.drawable.ic_menu_close_clear_cancel,
                     strings.decline,
-                    rejectPendingIntent
-                )
+                    rejectPendingIntent,
+                ),
             )
             builder.addAction(
                 NotificationCompat.Action(
                     android.R.drawable.ic_menu_call,
                     strings.accept,
-                    acceptPendingIntent
-                )
+                    acceptPendingIntent,
+                ),
             )
         }
-        if (!inApp) logIncomingAlertLimits(context)
-        val notification = builder.build()
-        try {
-            if (inApp) {
-                IsometrikIncomingCallService.stop(context)
-            } else if (IsometrikIncomingCallService.start(context, notification)) {
-                Log.d(logTag, "Incoming foreground service started for $callId")
-            }
-            // Always post: startForeground can still fail after start() returns.
-            NotificationManagerCompat.from(context).notify(incomingNotificationId, notification)
-            Log.d(logTag, "Incoming notification posted for $callId (inApp=$inApp)")
-        } catch (e: Throwable) {
-            // Never crash host app from notification posting.
-            Log.e(logTag, "Failed to post incoming notification", e)
-        }
-
+        return builder.build()
     }
 
     /**

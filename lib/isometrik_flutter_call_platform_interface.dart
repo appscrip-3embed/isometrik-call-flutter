@@ -1,6 +1,7 @@
 import 'package:plugin_platform_interface/plugin_platform_interface.dart';
 
 import 'isometrik_flutter_call_method_channel.dart';
+import 'src/models/incoming_call.dart';
 
 abstract class IsometrikFlutterCallPlatform extends PlatformInterface {
   /// Constructs a IsometrikFlutterCallPlatform.
@@ -45,7 +46,7 @@ abstract class IsometrikFlutterCallPlatform extends PlatformInterface {
     throw UnimplementedError('unregisterVoipToken() has not been implemented.');
   }
 
-  Future<void> reportIncomingCall({
+  Future<IsometrikReportIncomingCallResult> reportIncomingCall({
     required String callerName,
     required String callId,
     bool hasVideo = false,

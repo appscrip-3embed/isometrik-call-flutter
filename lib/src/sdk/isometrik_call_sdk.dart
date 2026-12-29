@@ -386,6 +386,9 @@ class IsometrikCallSdk {
       defaultTargetPlatform == TargetPlatform.iOS &&
       (session.configuration?.usePushKit ?? false);
 
+  /// iOS PushKit owns incoming; Android MQTT rings in-app (FCM dedupes duplicates).
+  bool get _deferIncomingRingToPushTrigger => usesNativeCallKit;
+
   /// Whether Dart should invoke native call-session bridge methods.
   ///
   /// `false` only on iOS when [IsometrikCallConfiguration.usePushKit] is
@@ -1817,9 +1820,13 @@ class IsometrikCallSdk {
     meetingRouterContext.outgoingCallPending = false;
     meetingRouterContext.nativeCallActive = true;
     meetingRouterContext.callAnsweredByDeviceId = null;
+    var nativeAlreadyRinging = false;
     try {
+      if (_androidInAppIncoming && !_skipIosCallKit && !skipNativeCallKitReport) {
+        await native.setInAppIncomingUi(enabled: true);
+      }
       if (!_skipIosCallKit && !skipNativeCallKitReport) {
-        await native.reportIncomingCall(
+        final report = await native.reportIncomingCall(
           callerName: _resolveIncomingCallerName(meeting: meeting),
           callId: mid,
           hasVideo: meeting.indicatesVideoCall,
@@ -1829,12 +1836,13 @@ class IsometrikCallSdk {
             'isGroupCall': _isGroupCall(primary: meeting),
           },
         );
+        nativeAlreadyRinging = report.alreadyRinging || report.skippedGroupCall;
       }
       final cfg = session.configuration;
       // Android: a call another engine already rang (FCM) has its no-answer
       // timer running natively; restarting it would ring longer than set.
       final nativeTimerRunning =
-          skipNativeCallKitReport &&
+          (skipNativeCallKitReport || nativeAlreadyRinging) &&
           defaultTargetPlatform == TargetPlatform.android;
       if (cfg != null && !nativeTimerRunning) {
         await _scheduleNativeHangupIfEnabled(
@@ -1842,7 +1850,11 @@ class IsometrikCallSdk {
         );
       }
       // Show the incoming screen before the network round trip below.
-      if (_showsInAppIncoming) {
+      if (_showsInAppIncoming && !nativeAlreadyRinging) {
+        _presentInAppIncoming(meeting, mid);
+      } else if (_showsInAppIncoming &&
+          nativeAlreadyRinging &&
+          inAppIncomingCall.value?.meetingId != mid) {
         _presentInAppIncoming(meeting, mid);
       }
       // Swift: after incoming CallKit succeeds, `publishMessage(.callRingingMessage)`.
@@ -1977,6 +1989,15 @@ class IsometrikCallSdk {
 
     // Ended already (the end push or MQTT came first).
     if (isMeetingTerminated(mid)) return true;
+    if (_isRingingIncoming(mid)) {
+      IsometrikLog.d(_tag, 'push — already ringing $mid');
+      return true;
+    }
+    if (_reportedIncomingMeetingIds.contains(mid)) {
+      IsometrikLog.d(_tag, 'push — duplicate incoming $mid');
+      return true;
+    }
+
     if (_autoNativeSub != null) {
       // The app is running with auto handling: same path as MQTT, which
       // dedupes when both deliver the call.
@@ -2485,8 +2506,7 @@ class IsometrikCallSdk {
         final mid = meeting.meetingId?.trim();
         if (mid == null || mid.isEmpty) return;
 
-        final usePushForIncoming = usesNativeCallKit;
-        if (usePushForIncoming) {
+        if (_deferIncomingRingToPushTrigger) {
           // PushKit/FCM is the only trigger for incoming UI.
           // MQTT can only refresh pending details for the already-shown call.
           if (_isIncomingCallShown && _incomingCallId == mid) {
