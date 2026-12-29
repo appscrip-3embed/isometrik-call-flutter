@@ -1822,9 +1822,6 @@ class IsometrikCallSdk {
     meetingRouterContext.callAnsweredByDeviceId = null;
     var nativeAlreadyRinging = false;
     try {
-      if (_androidInAppIncoming && !_skipIosCallKit && !skipNativeCallKitReport) {
-        await native.setInAppIncomingUi(enabled: true);
-      }
       if (!_skipIosCallKit && !skipNativeCallKitReport) {
         final report = await native.reportIncomingCall(
           callerName: _resolveIncomingCallerName(meeting: meeting),
@@ -2301,9 +2298,6 @@ class IsometrikCallSdk {
 
     _autoNativeSub?.cancel();
     _autoNativeSub = native.events.listen(_handleAutoNativeEvent);
-    if (defaultTargetPlatform == TargetPlatform.android) {
-      unawaited(native.setInAppIncomingUi(enabled: onShowIncomingCall != null));
-    }
     unawaited(_drainEarlyCallEvents());
   }
 
@@ -2650,6 +2644,9 @@ class IsometrikCallSdk {
     _inAppIncomingTimeout = null;
     _stopInAppRinger();
     if (inAppIncomingCall.value != null) inAppIncomingCall.value = null;
+    if (defaultTargetPlatform == TargetPlatform.android && _androidInAppIncoming) {
+      unawaited(native.setInAppIncomingUi(enabled: false));
+    }
   }
 
   /// Silences the in-app incoming ringtone/vibration without declining —

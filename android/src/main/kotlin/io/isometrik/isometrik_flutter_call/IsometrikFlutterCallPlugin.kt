@@ -677,13 +677,14 @@ class IsometrikFlutterCallPlugin :
             "setInAppIncomingUi" -> {
                 inAppIncomingUi = call.argument<Boolean>("enabled") ?: false
                 val context = applicationContext
-                if (inAppIncomingUi && context != null && ringingCallId != null) {
+                if (inAppIncomingUi && context != null && ringingCallId != null &&
+                    useInAppIncomingNotification()
+                ) {
+                    // Suppress heads-up only while the host Activity is really in front.
                     IsometrikIncomingCallService.stop(context)
                     NotificationManagerCompat.from(context).cancel(incomingNotificationId)
-                } else if (useInAppIncomingNotification() && ringingCallId != null &&
-                    ringingCallId == activeCallId
-                ) {
-                    showIncomingCallNotification()
+                } else if (ringingCallId != null) {
+                    refreshIncomingNotificationIfRinging()
                 }
                 result.success(null)
             }
