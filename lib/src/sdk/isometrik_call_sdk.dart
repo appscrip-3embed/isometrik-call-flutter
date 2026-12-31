@@ -414,11 +414,14 @@ class IsometrikCallSdk {
   bool get _showsInAppIncoming => usesInAppIncomingUi || _androidInAppIncoming;
 
   /// App visible enough to show [IsometrikIncomingCallPage] without a heads-up.
+  ///
+  /// `inactive` can still mean the activity has no window focus (home screen,
+  /// another app on top). Matching Android [useInAppIncomingNotification]: only
+  /// [AppLifecycleState.resumed] suppresses the heads-up / full-screen intent.
   bool get _hostForegroundForInAppIncoming {
     try {
-      final state = WidgetsBinding.instance.lifecycleState;
-      return state == AppLifecycleState.resumed ||
-          state == AppLifecycleState.inactive;
+      return WidgetsBinding.instance.lifecycleState ==
+          AppLifecycleState.resumed;
     } catch (_) {
       return false;
     }
@@ -1836,14 +1839,6 @@ class IsometrikCallSdk {
     meetingRouterContext.callAnsweredByDeviceId = null;
     var nativeAlreadyRinging = false;
     try {
-      final willShowInAppIncoming = _showsInAppIncoming && !skipNativeCallKitReport;
-      if (defaultTargetPlatform == TargetPlatform.android &&
-          _androidInAppIncoming &&
-          willShowInAppIncoming &&
-          _hostForegroundForInAppIncoming) {
-        // Suppress heads-up before [reportIncomingCall] posts it (foreground).
-        await native.setInAppIncomingUi(enabled: true);
-      }
       if (!_skipIosCallKit && !skipNativeCallKitReport) {
         final report = await native.reportIncomingCall(
           callerName: _resolveIncomingCallerName(meeting: meeting),
@@ -1868,13 +1863,22 @@ class IsometrikCallSdk {
           cfg.callHangupTimeOnNoAnswerSeconds,
         );
       }
-      // Show the incoming screen before the network round trip below.
+      // Show the in-app incoming screen when the host is actually visible.
+      // When native is already ringing (FCM / notification), wait for
+      // [syncAndroidIncomingCallUiForLifecycle] on resume — avoids killing the
+      // foreground service with `setInAppIncomingUi(true)` while backgrounded.
       if (_showsInAppIncoming && !nativeAlreadyRinging) {
-        _presentInAppIncoming(meeting, mid);
+        if (!_androidInAppIncoming || _hostForegroundForInAppIncoming) {
+          _presentInAppIncoming(meeting, mid);
+        }
       } else if (_showsInAppIncoming &&
           nativeAlreadyRinging &&
+          !_androidInAppIncoming &&
           inAppIncomingCall.value?.meetingId != mid) {
         _presentInAppIncoming(meeting, mid);
+      }
+      if (_androidInAppIncoming && nativeAlreadyRinging) {
+        unawaited(syncAndroidIncomingCallUiForLifecycle());
       }
       // Swift: after incoming CallKit succeeds, `publishMessage(.callRingingMessage)`.
       final did = session.deviceId;
@@ -2344,11 +2348,45 @@ class IsometrikCallSdk {
     if (_onShowCallPage == null) return;
     if (_isIncomingCallShown &&
         !meetingRouterContext.nativeCallActive &&
+        inAppIncomingCall.value == null &&
         (meetingRouterContext.callDetailsMeetingId == null ||
             meetingRouterContext.callDetailsMeetingId == _incomingCallId)) {
       _resetRuntimeCallState(meetingId: _incomingCallId);
     }
     _pushRinging.clear();
+    unawaited(syncAndroidIncomingCallUiForLifecycle());
+  }
+
+  /// Android: one incoming surface — notification when backgrounded, in-app
+  /// full screen when resumed (dismisses the heads-up).
+  Future<void> syncAndroidIncomingCallUiForLifecycle() async {
+    if (!_androidInAppIncoming) return;
+    final mid = _incomingCallId?.trim();
+    if (mid == null || mid.isEmpty || !_isIncomingCallShown) {
+      if (inAppIncomingCall.value != null) inAppIncomingCall.value = null;
+      return;
+    }
+    final meeting = _pendingIncomingMeeting;
+    if (meeting == null) return;
+
+    if (!_hostForegroundForInAppIncoming) {
+      await native.setInAppIncomingUi(enabled: false);
+      return;
+    }
+
+    if (inAppIncomingCall.value?.meetingId != mid) {
+      _presentInAppIncoming(meeting, mid);
+      return;
+    }
+    await native.setInAppIncomingUi(enabled: true);
+  }
+
+  /// Android: user left the app while an incoming call rings — allow the
+  /// notification / foreground service path again.
+  Future<void> onHostLifecycleBackgroundForIncoming() async {
+    if (!_androidInAppIncoming) return;
+    if (!_isIncomingCallShown && inAppIncomingCall.value == null) return;
+    await native.setInAppIncomingUi(enabled: false);
   }
 
   /// Disable automatic call handling; host app resumes manual control.
@@ -2670,8 +2708,10 @@ class IsometrikCallSdk {
     if (_androidInAppIncoming) {
       // Native rings, times out and posts the notification (silently while
       // the app is in front: this also drops a heads-up already shown).
-      unawaited(native.setInAppIncomingUi(enabled: true));
-      _onShowIncomingCall?.call(call);
+      unawaited(() async {
+        await native.setInAppIncomingUi(enabled: true);
+        _onShowIncomingCall?.call(call);
+      }());
       return;
     }
     // CallKit's no-answer hangup is off in this mode; time out in Dart.

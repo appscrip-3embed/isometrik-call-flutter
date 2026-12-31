@@ -2594,10 +2594,14 @@ class IsometrikCallController extends ChangeNotifier {
       ..on<TrackSubscribedEvent>((e) {
         // On hold: media that arrives now stays paused too.
         if (_onHold) unawaited(_applyHoldToRemote(e.publication));
-        if (e.track is AudioTrack &&
-            defaultTargetPlatform == TargetPlatform.android) {
-          // Remote audio can stay silent until communication mode is set.
-          unawaited(_syncAndroidVoiceAudioAfterConnect());
+        if (e.track is AudioTrack) {
+          if (defaultTargetPlatform == TargetPlatform.android) {
+            // Remote audio can stay silent until communication mode is set.
+            unawaited(_syncAndroidVoiceAudioAfterConnect());
+          } else if (defaultTargetPlatform == TargetPlatform.iOS) {
+            unawaited(_iosHandoffAudioToLiveKit());
+            unawaited(_iosRefreshNativeVoipAudio(hardReset: false));
+          }
         }
         if (e.track is VideoTrack && !e.publication.isScreenShare) {
           _everHadVideo = true;
