@@ -106,6 +106,20 @@ class IsometrikFlutterCallPlugin :
         private const val decisionAccept = "accept"
         private const val decisionReject = "reject"
 
+        @Volatile
+        private var incomingNotificationSeq = 0
+
+        private var pendingIncomingNotificationUpgrade: Runnable? = null
+
+        /** True while [ringingCallId] is set — blocks stray FGS starts after Answer. */
+        fun isIncomingRingActive(): Boolean = ringingCallId != null
+
+        private fun cancelIncomingNotificationUpgrade() {
+            incomingNotificationSeq++
+            pendingIncomingNotificationUpgrade?.let { mainHandler.removeCallbacks(it) }
+            pendingIncomingNotificationUpgrade = null
+        }
+
         /** Rings at most this long when Dart never schedules its no-answer timer. */
         private const val fallbackRingSeconds = 60.0
         /** Metadata key: seconds to ring before "unanswered" (not shown, not echoed). */
@@ -186,6 +200,10 @@ class IsometrikFlutterCallPlugin :
 
         private fun refreshIncomingNotificationForAllPlugins() {
             if (ringingCallId == null) return
+            // Full-screen Dart incoming while the app is visible — no heads-up.
+            // When the user leaves the app, [useInAppIncomingNotification] is false
+            // and we post the notification from onActivityPaused.
+            if (inAppIncomingUi && useInAppIncomingNotification()) return
             for (plugin in livePlugins()) {
                 plugin.refreshIncomingNotificationIfRinging()
             }
@@ -410,6 +428,7 @@ class IsometrikFlutterCallPlugin :
 
         /** Silences [callId] (or whatever rings) and forgets it as ringing. No events. */
         private fun clearRinging(context: Context?, callId: String?) {
+            cancelIncomingNotificationUpgrade()
             cancelScheduledHangup()
             stopIncomingRingtone()
             releaseIncomingWakeLock()
@@ -677,14 +696,10 @@ class IsometrikFlutterCallPlugin :
             "setInAppIncomingUi" -> {
                 inAppIncomingUi = call.argument<Boolean>("enabled") ?: false
                 val context = applicationContext
-                if (inAppIncomingUi && context != null && ringingCallId != null &&
-                    useInAppIncomingNotification()
-                ) {
-                    // Suppress heads-up only while the host Activity is really in front.
+                if (context != null && ringingCallId != null && inAppIncomingUi) {
+                    cancelIncomingNotificationUpgrade()
                     IsometrikIncomingCallService.stop(context)
                     NotificationManagerCompat.from(context).cancel(incomingNotificationId)
-                } else if (ringingCallId != null) {
-                    refreshIncomingNotificationIfRinging()
                 }
                 result.success(null)
             }
@@ -1357,11 +1372,28 @@ class IsometrikFlutterCallPlugin :
             // Start the FGS with a non-CallStyle notification, then upgrade when allowed.
             val base =
                 buildIncomingCallNotification(context, callId, useCallStyle = false, inApp = false)
-            var posted = false
-            if (IsometrikIncomingCallService.start(context, base)) {
-                if (IsometrikIncomingCallService.isForeground) {
-                    Log.d(logTag, "Incoming foreground service started for $callId")
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            if (!IsometrikIncomingCallService.start(context, base)) {
+                NotificationManagerCompat.from(context).notify(incomingNotificationId, base)
+                Log.d(logTag, "Incoming notification only (FGS start failed) for $callId")
+                return
+            }
+            val seq = incomingNotificationSeq
+            val upgradeRunnable = Runnable {
+                pendingIncomingNotificationUpgrade = null
+                if (seq != incomingNotificationSeq) return@Runnable
+                if (callId != ringingCallId) return@Runnable
+                if (inAppIncomingUi) return@Runnable
+                if (!IsometrikIncomingCallService.isForeground) {
+                    NotificationManagerCompat.from(context).notify(incomingNotificationId, base)
+                    Log.w(
+                        logTag,
+                        "Incoming FGS not foreground yet; posted notification for $callId",
+                    )
+                    return@Runnable
+                }
+                Log.d(logTag, "Incoming foreground service active for $callId")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    try {
                         val styled =
                             buildIncomingCallNotification(
                                 context,
@@ -1369,32 +1401,20 @@ class IsometrikFlutterCallPlugin :
                                 useCallStyle = true,
                                 inApp = false,
                             )
-                        try {
-                            NotificationManagerCompat.from(context)
-                                .notify(incomingNotificationId, styled)
-                            posted = true
-                            Log.d(logTag, "Incoming CallStyle notification posted for $callId")
-                        } catch (e: Throwable) {
-                            Log.w(
-                                logTag,
-                                "CallStyle notify failed for $callId; keeping FGS base notification",
-                                e,
-                            )
-                            posted = true
-                        }
-                    } else {
-                        posted = true
+                        NotificationManagerCompat.from(context)
+                            .notify(incomingNotificationId, styled)
+                        Log.d(logTag, "Incoming CallStyle notification posted for $callId")
+                    } catch (e: Throwable) {
+                        Log.w(
+                            logTag,
+                            "CallStyle notify failed for $callId; keeping FGS base notification",
+                            e,
+                        )
                     }
                 }
             }
-
-            if (!posted) {
-                NotificationManagerCompat.from(context).notify(incomingNotificationId, base)
-                Log.d(
-                    logTag,
-                    "Incoming fallback notification posted for $callId (fgs=${IsometrikIncomingCallService.isForeground})",
-                )
-            }
+            pendingIncomingNotificationUpgrade = upgradeRunnable
+            mainHandler.post(upgradeRunnable)
         } catch (e: Throwable) {
             Log.e(logTag, "Failed to post incoming notification", e)
         }

@@ -26,6 +26,9 @@ enum IsometrikMeetingAction {
     if (raw == null || raw.isEmpty) {
       return IsometrikMeetingAction.unknown;
     }
+    if (raw.startsWith('meetingEnded')) {
+      return IsometrikMeetingAction.meetingEnded;
+    }
     return IsometrikMeetingAction.values.firstWhere(
       (e) => e.rawValue == raw,
       orElse: () => IsometrikMeetingAction.unknown,

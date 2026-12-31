@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 import '../api/isometrik_api_error.dart';
@@ -411,6 +412,17 @@ class IsometrikCallSdk {
       _onShowIncomingCall != null;
 
   bool get _showsInAppIncoming => usesInAppIncomingUi || _androidInAppIncoming;
+
+  /// App visible enough to show [IsometrikIncomingCallPage] without a heads-up.
+  bool get _hostForegroundForInAppIncoming {
+    try {
+      final state = WidgetsBinding.instance.lifecycleState;
+      return state == AppLifecycleState.resumed ||
+          state == AppLifecycleState.inactive;
+    } catch (_) {
+      return false;
+    }
+  }
 
   Future<bool> _canMakeOutgoingNativeCall() async {
     if (_skipIosCallKit) return true;
@@ -1226,7 +1238,9 @@ class IsometrikCallSdk {
         }
         _markLocalOutgoingMeeting(mid);
         _publicMeetingIds.add(mid);
-        if (memberIds.length > 1 || data.isGroupMeeting) {
+        if (memberIds.length > 1 ||
+            data.isGroupMeeting ||
+            callType == IsometrikLiveCallType.groupCall) {
           _groupMeetingIds.add(mid);
         }
         meetingRouterContext.callDetailsMeetingId = mid;
@@ -1822,6 +1836,14 @@ class IsometrikCallSdk {
     meetingRouterContext.callAnsweredByDeviceId = null;
     var nativeAlreadyRinging = false;
     try {
+      final willShowInAppIncoming = _showsInAppIncoming && !skipNativeCallKitReport;
+      if (defaultTargetPlatform == TargetPlatform.android &&
+          _androidInAppIncoming &&
+          willShowInAppIncoming &&
+          _hostForegroundForInAppIncoming) {
+        // Suppress heads-up before [reportIncomingCall] posts it (foreground).
+        await native.setInAppIncomingUi(enabled: true);
+      }
       if (!_skipIosCallKit && !skipNativeCallKitReport) {
         final report = await native.reportIncomingCall(
           callerName: _resolveIncomingCallerName(meeting: meeting),
@@ -2347,6 +2369,33 @@ class IsometrikCallSdk {
     switch (e) {
       case IsometrikRoutedMeetingEnded():
         final endedMid = e.meeting.meetingId?.trim();
+        final rawEndAction = (e.meeting.action ?? '').trim();
+        if (endedMid != null &&
+            endedMid.isNotEmpty &&
+            _groupMeetingIds.contains(endedMid)) {
+          final hostStillRinging =
+              meetingRouterContext.outgoingCallPending &&
+              meetingRouterContext.callDetailsMeetingId?.trim() == endedMid;
+          final inviteeStillRinging = _isRingingIncoming(endedMid);
+          // Group ring: one invitee declining can make the server emit
+          // no-user-publishing or rejection-by-all before others answer.
+          if (rawEndAction == 'meetingEndedDueToNoUserPublishing' &&
+              (hostStillRinging || inviteeStillRinging)) {
+            IsometrikLog.d(
+              _tag,
+              'auto-handler — ignore spurious group ring end ($rawEndAction) $endedMid',
+            );
+            return;
+          }
+          if (rawEndAction == 'meetingEndedDueToRejectionByAll' &&
+              hostStillRinging) {
+            IsometrikLog.d(
+              _tag,
+              'auto-handler — ignore rejection-by-all while host still ringing $endedMid',
+            );
+            return;
+          }
+        }
         final waitingPreviousMid = _callWaitingPreviousMeetingId?.trim();
         final waitingAcceptMid = _waitingCallAcceptInProgressMeetingId?.trim();
         final waitingTransitionActive =
@@ -2501,14 +2550,28 @@ class IsometrikCallSdk {
         if (mid == null || mid.isEmpty) return;
 
         if (_deferIncomingRingToPushTrigger) {
-          // PushKit/FCM is the only trigger for incoming UI.
-          // MQTT can only refresh pending details for the already-shown call.
+          // PushKit/FCM is the primary trigger. Group calls are often delivered
+          // on chat/call MQTT without a VoIP push — ring from MQTT when needed.
           if (_isIncomingCallShown && _incomingCallId == mid) {
             _pendingIncomingMeeting = _mergeIncomingPendingDetail(
               meeting,
               _pendingIncomingMeeting,
             );
             meetingRouterContext.callDetailsMeetingId = mid;
+            return;
+          }
+          if (meeting.isGroupMeeting &&
+              !isMeetingTerminated(mid) &&
+              !_reportedIncomingMeetingIds.contains(mid)) {
+            final createdBy =
+                meeting.createdBy ??
+                meeting.userId ??
+                meeting.initiatorIdentifier ??
+                meeting.senderId;
+            if (createdBy == null ||
+                createdBy != meetingRouterContext.currentUserId) {
+              await reportIncomingCallFromMeeting(meeting);
+            }
           }
           return;
         }
@@ -2665,13 +2728,14 @@ class IsometrikCallSdk {
   Future<void> answerInAppIncomingCall(String meetingId) async {
     final call = inAppIncomingCall.value;
     if (call == null || call.meetingId != meetingId) return;
-    _clearInAppIncoming();
-    // Android: native silences the call and sends `callAnswered`, as the
-    // notification's Answer does, so every engine sees the same answer.
+    // Android: answer before `setInAppIncomingUi(false)` — disabling in-app UI
+    // must not restart the incoming FGS while we clear ringing.
     if (defaultTargetPlatform == TargetPlatform.android &&
         await native.answerIncomingCall(callId: meetingId)) {
+      _clearInAppIncoming();
       return;
     }
+    _clearInAppIncoming();
     await _processCallEvent(
       IsometrikNativeCallEvent(
         type: 'callAnswered',

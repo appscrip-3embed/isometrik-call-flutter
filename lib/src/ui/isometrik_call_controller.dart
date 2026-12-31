@@ -2044,12 +2044,16 @@ class IsometrikCallController extends ChangeNotifier {
   /// [keepMembership]: only stop publishing (`/publish/stop`), so the user
   /// stays a member and can rejoin within the booked window (scheduled
   /// calls). Same as the web SDK's `leaveCall({ keepMembership: true })`.
-  Future<void> endCall({bool keepMembership = false}) async {
+  Future<void> endCall({bool? keepMembership}) async {
     if (_status == IsometrikCallStatus.ended) {
       await _cleanupFuture;
       return;
     }
-    _keepMembership = keepMembership;
+    // Group / public v2: stop publishing only so others stay in the room (web:
+    // leaveCall({ keepMembership: true })). Full leave ends the meeting for
+    // everyone on many backends when the host hangs up.
+    _keepMembership =
+        keepMembership ?? isGroupCall || sdk.isPublicMeeting(meetingId);
     _endWith(_defaultEndReason());
     await _cleanupFuture;
   }
